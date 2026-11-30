@@ -16,6 +16,7 @@
 // registered on every server.
 namespace grpc
 
+import io
 import net
 import protobuf as proto
 
@@ -238,9 +239,10 @@ struct Call {
 // A unary handler: the reply, or a status error (NotFound, ...).
 // The signature must be func(*Call, Q) Task<R!>.
 
-// Server is a net.http handler serving registered unary methods.
+// Server is a net.http handler serving registered unary and streaming methods.
 struct Server {
     handlers map[string]func(*Call, []byte) Task<reply>
+    streams  map[string]func(*Call, []byte, *http.Response) Task<reply>
     health   bool
 
     // Serve handles one gRPC call (net.http.Handler).
@@ -253,6 +255,16 @@ struct Server {
     func Handle<Q, R>(service string, method string, h func(*Call, Q) Task<R!>) *Server {
         this.handlers[service + "/" + method] = func(c *Call, body []byte) Task<reply> {
             return invoke<Q, R>(h, c, body)
+        }
+        return this
+    }
+
+    // Stream registers a server-streaming method: the handler sends replies
+    // with st.Send; returning an error after the first message puts the
+    // status in the final trailers.
+    func Stream<Q, R>(service string, method string, h func(*Call, Q, *Stream<R>) Task<void!>) *Server {
+        this.streams[service + "/" + method] = func(c *Call, body []byte, res *http.Response) Task<reply> {
+            return invokeStream<Q, R>(h, c, body, res)
         }
         return this
     }
@@ -271,18 +283,80 @@ struct Server {
     }
 }
 
-// The reply of a handler after dispatch: the encoded body or a status.
+// The reply of a handler after dispatch: the encoded body or a status;
+// Started says the body already went out (a streamed call).
 struct reply {
-    Body []byte
-    Code int
-    Msg  string
+    Body    []byte
+    Code    int
+    Msg     string
+    Started bool
 }
 
 // NewServer returns a server with the health service registered.
 func NewServer() *Server {
-    var s = new Server{handlers: map[string]func(*Call, []byte) Task<reply>{}, health: true}
+    var s = new Server{
+        handlers: map[string]func(*Call, []byte) Task<reply>{},
+        streams: map[string]func(*Call, []byte, *http.Response) Task<reply>{},
+        health: true,
+    }
     s.Handle<HealthCheckRequest, HealthCheckResponse>("grpc.health.v1.Health", "Check", healthCheck)
     return s
+}
+
+// Stream sends the replies of a server-streaming method.
+struct Stream<R> {
+    res  *http.Response
+    sent bool
+
+    // Send writes one message and flushes it to the client.
+    func Send(v R) Task<void!> {
+        return sendStream(this, v)
+    }
+
+    // Sent reports whether a message went out already.
+    func Sent() bool {
+        return this.sent
+    }
+}
+
+async func sendStream<R>(s *Stream<R>, v R) void! {
+    var payload = protobuf.Encode(v)
+    s.sent = true
+    s.res.Write(strings.FromBytes(frameMessage(payload)))
+    await s.res.Flush()?
+    return
+}
+
+async func invokeStream<Q, R>(
+    h func(*Call, Q, *Stream<R>) Task<void!>,
+    c *Call,
+    body []byte,
+    res *http.Response,
+) reply {
+    var out = reply{}
+    var req Q
+    try {
+        req = protobuf.Decode<Q>(body)?
+    } catch err {
+        out.Code = int(Code.Internal)
+        out.Msg = "cannot decode the request: " + err.Message()
+        return out
+    }
+    var st = new Stream<R>{res: res}
+    try {
+        await h(c, req, st)?
+    } catch err {
+        var se StatusError
+        if errors.As(err, &se) {
+            out.Code = se.Code
+            out.Msg = se.Msg
+        } else {
+            out.Code = CodeOf(err)
+            out.Msg = err.Message()
+        }
+    }
+    out.Started = st.sent
+    return out
 }
 
 // The health service (grpc.health.v1). Status is the enum as an integer:
@@ -346,11 +420,12 @@ async func serveCall(s *Server, req *http.Request, res *http.Response) void! {
     var path = strings.TrimPrefix(req.Path, "/")
     res.SetHeader("Content-Type", "application/grpc")
     var fn = s.handlers[path]
+    var stfn = s.streams[path]
     if req.Method != "POST" {
         writeStatus(res, int(Code.Unimplemented), "grpc: " + req.Method + " is not supported")
         return
     }
-    if fn == nil {
+    if fn == nil && stfn == nil {
         writeStatus(res, int(Code.Unimplemented), "grpc: unknown method " + path)
         return
     }
@@ -367,6 +442,24 @@ async func serveCall(s *Server, req *http.Request, res *http.Response) void! {
     }
     if !hasOne {
         writeStatus(res, int(Code.Internal), "grpc: the request has no message")
+        return
+    }
+    if stfn != nil {
+        var sout = await stfn(c, body, res)
+        if sout.Code != int(Code.Ok) {
+            if sout.Started {
+                // messages already went out: the status travels in the
+                // final trailers
+                res.SetTrailer("Grpc-Status", strconv.Itoa(sout.Code))
+                if sout.Msg != "" {
+                    res.SetTrailer("Grpc-Message", encodeMessage(sout.Msg))
+                }
+                return
+            }
+            writeStatus(res, sout.Code, sout.Msg)
+            return
+        }
+        res.SetTrailer("Grpc-Status", "0")
         return
     }
     var out = await fn(c, body)
@@ -407,6 +500,12 @@ struct Client {
     func Call<Q, R>(service string, method string, req Q, o CallOptions) Task<R!> {
         return call<Q, R>(this, service, method, req, o)
     }
+
+    // OpenStream starts the server-streaming method service/method; Recv
+    // reads the replies.
+    func OpenStream<Q, R>(service string, method string, req Q, o CallOptions) Task<*ClientStream<R>!> {
+        return openStream<Q, R>(this, service, method, req, o)
+    }
 }
 
 // NewClient returns a client for target.
@@ -419,18 +518,7 @@ func NewClient(target string) *Client {
 }
 
 async func call<Q, R>(c *Client, service string, method string, req Q, o CallOptions) R! {
-    var cr = http.NewRequest("POST", c.target + "/" + service + "/" + method)
-    cr.Header("Content-Type", "application/grpc")
-    cr.Header("TE", "trailers")
-    cr.Header("Grpc-Accept-Encoding", "identity")
-    if o.TimeoutMS > 0 {
-        cr.Header("Grpc-Timeout", strconv.Itoa(o.TimeoutMS) + "m")
-    }
-    for k, v in o.Metadata {
-        cr.Header(k, v)
-    }
-    var payload = protobuf.Encode(req)
-    cr.Body(strings.FromBytes(frameMessage(payload)))
+    var cr = buildRequest<Q>(c, service, method, req, o)
     var res = await c.inner.Send(cr)?
     if res.Status != 200 {
         if res.Status == 504 {
@@ -452,4 +540,114 @@ async func call<Q, R>(c *Client, service string, method string, req Q, o CallOpt
         return StatusError{Code: int(Code.Internal), Msg: "the response has no message"}
     }
     return protobuf.Decode<R>(msg)?
+}
+
+// buildRequest makes the HTTP/2 request of a call: headers, metadata, the
+// deadline and the framed message.
+func buildRequest<Q>(c *Client, service string, method string, req Q, o CallOptions) *http.ClientRequest {
+    var cr = http.NewRequest("POST", c.target + "/" + service + "/" + method)
+    cr.Header("Content-Type", "application/grpc")
+    cr.Header("TE", "trailers")
+    cr.Header("Grpc-Accept-Encoding", "identity")
+    if o.TimeoutMS > 0 {
+        cr.Header("Grpc-Timeout", strconv.Itoa(o.TimeoutMS) + "m")
+    }
+    for k, v in o.Metadata {
+        cr.Header(k, v)
+    }
+    var payload = protobuf.Encode(req)
+    cr.Body(strings.FromBytes(frameMessage(payload)))
+    return cr
+}
+
+// ClientStream receives the replies of a server-streaming call.
+struct ClientStream<R> {
+    res    http.Response
+    reader *http.BodyReader
+    buf    []byte
+    done   bool
+
+    // Recv returns the next message; io.EOF at the end of a stream that
+    // ended with OK, a *StatusError otherwise.
+    func Recv() Task<R!> {
+        return recvStream<R>(this)
+    }
+
+    // Close stops reading (the stream is reset unless it already ended).
+    func Close() {
+        if this.reader != nil {
+            this.reader.Close()
+        }
+    }
+}
+
+func openStream<Q, R>(c *Client, service string, method string, req Q, o CallOptions) Task<*ClientStream<R>!> {
+    return openStreamTask<Q, R>(c, service, method, req, o)
+}
+
+async func openStreamTask<Q, R>(c *Client, service string, method string, req Q, o CallOptions) *ClientStream<R>! {
+    var cr = buildRequest<Q>(c, service, method, req, o)
+    var res = await c.inner.Stream(cr)?
+    if res.Status != 200 {
+        if res.Reader != nil {
+            res.Reader.Close()
+        }
+        if res.Status == 504 {
+            return statusErr(Code.DeadlineExceeded, "the server answered 504")
+        }
+        return statusErr(Code.Unavailable, "HTTP " + strconv.Itoa(res.Status))
+    }
+    return new ClientStream<R>{res: res, reader: res.Reader, buf: []}
+}
+
+async func recvStream<R>(s *ClientStream<R>) R! {
+    if s.done {
+        return io.EOF
+    }
+    var eof = false
+    for len(s.buf) < 5 {
+        var piece = await s.reader.Read(65536)?
+        if len(piece) == 0 {
+            eof = true
+            break
+        }
+        s.buf = append(s.buf, piece...)
+    }
+    if eof {
+        var end = try streamEnd<R>(s) catch err {
+            return err
+        }
+        return end
+    }
+    if s.buf[0] != 0 {
+        s.done = true
+        return StatusError{Code: int(Code.Internal), Msg: "grpc: compressed messages are not supported"}
+    }
+    var n = int(s.buf[1]) << 24 | int(s.buf[2]) << 16 | int(s.buf[3]) << 8 | int(s.buf[4])
+    for len(s.buf) < 5 + n {
+        var piece = await s.reader.Read(65536)?
+        if len(piece) == 0 {
+            s.done = true
+            return StatusError{Code: int(Code.Internal), Msg: "grpc: truncated message"}
+        }
+        s.buf = append(s.buf, piece...)
+    }
+    var msg = s.buf[5..5 + n]
+    s.buf = s.buf[5 + n..]
+    return protobuf.Decode<R>(msg)?
+}
+
+// streamEnd finishes a stream: the status from the trailers, io.EOF when it
+// ended with OK.
+func streamEnd<R>(s *ClientStream<R>) R! {
+    s.done = true
+    if len(s.buf) != 0 {
+        return StatusError{Code: int(Code.Internal), Msg: "grpc: truncated message frame"}
+    }
+    var st = s.res.Trailer("Grpc-Status")
+    if st != "" && st != "0" {
+        var code = try strconv.Atoi(st) else int(Code.Unknown)
+        return StatusError{Code: code, Msg: decodeMessage(s.res.Trailer("Grpc-Message"))}
+    }
+    return io.EOF
 }

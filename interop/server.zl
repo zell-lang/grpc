@@ -23,9 +23,17 @@ async func Say(c *grpc.Call, req EchoRequest) EchoReply! {
     return EchoReply{Text: req.Text + "!", Count: int32(len(req.Text))}
 }
 
+async func Count(c *grpc.Call, req EchoRequest, st *grpc.Stream<EchoReply>) void! {
+    var n = len(req.Text)
+    for i in 0..n {
+        await st.Send(EchoReply{Text: req.Text, Count: int32(i)})?
+    }
+}
+
 async func main() void! {
     var s = grpc.NewServer()
     s.Handle<EchoRequest, EchoReply>("test.Echo", "Say", Say)
+    s.Stream<EchoRequest, EchoReply>("test.Echo", "Count", Count)
     var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true}
     srv.Listen()?
     var serving = srv.Serve()

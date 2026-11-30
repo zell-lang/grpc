@@ -172,3 +172,73 @@ async func ExampleHealth() {
     // 1
     // 5
 }
+
+async func runServerStream() void! {
+    var s = NewServer()
+    s.Stream<EchoRequest, EchoReply>("test.Echo", "Count", func(c *Call, req EchoRequest, st *Stream<EchoReply>) Task<void!> {
+        return (async func() void! {
+            var n = len(req.Text)
+            for i in 0..n {
+                await st.Send(EchoReply{Text: req.Text, Count: int32(i)})?
+            }
+        })()
+    })
+    s.Stream<EchoRequest, EchoReply>("test.Echo", "Half", func(c *Call, req EchoRequest, st *Stream<EchoReply>) Task<void!> {
+        return (async func() void! {
+            await st.Send(EchoReply{Text: "first"})?
+            return NotFound("stop here")
+        })()
+    })
+    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true}
+    srv.Listen()?
+    var serving = srv.Serve()
+    var c = NewClient(srv.URL())
+
+    // Three messages, then io.EOF.
+    var st = await c.OpenStream<EchoRequest, EchoReply>("test.Echo", "Count", EchoRequest{Text: "abc"}, CallOptions{})?
+    var got = ""
+    var eof = false
+    for {
+        var m EchoReply
+        try {
+            m = await st.Recv()?
+        } catch err {
+            if errors.Is(err, io.EOF) {
+                eof = true
+            } else {
+                println("stream error:", err.Message())
+            }
+            break
+        }
+        got += fmt.Format("{0}:{1} ", m.Text, m.Count)
+    }
+    println(got)
+    println(eof)
+
+    // One message, then the status in the trailers.
+    var half = await c.OpenStream<EchoRequest, EchoReply>("test.Echo", "Half", EchoRequest{}, CallOptions{})?
+    var first = await half.Recv()?
+    println(first.Text)
+    try {
+        var _ = await half.Recv()?
+        println("no error")
+    } catch err {
+        println(CodeOf(err), err.Message())
+    }
+
+    await srv.Shutdown()
+    await serving?
+}
+
+async func ExampleServerStream() {
+    try {
+        await runServerStream()?
+    } catch err {
+        println("unexpected:", err.Message())
+    }
+    // Output:
+    // abc:0 abc:1 abc:2
+    // true
+    // first
+    // 5 grpc: NOT_FOUND: stop here
+}

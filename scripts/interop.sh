@@ -30,6 +30,16 @@ else
     echo "Say: unexpected $out"
 fi
 
+stream=$(grpcurl -plaintext -import-path . -proto echo.proto -d '{"text": "abc"}' "127.0.0.1:$port" test.Echo/Count)
+# one JSON object per message (count 0 is a proto3 default and is not shown)
+lines=$(printf '%s' "$stream" | grep -o '"text"' | wc -l | tr -d ' ')
+if [ "$lines" -eq 3 ]; then
+    ok=$((ok + 1))
+    echo "count: $lines messages"
+else
+    echo "count: unexpected (messages=$lines) $stream"
+fi
+
 err=$(grpcurl -plaintext -import-path . -proto echo.proto -d '{"text": ""}' "127.0.0.1:$port" test.Echo/Say 2>&1 || true)
 if echo "$err" | grep -q 'NotFound'; then
     ok=$((ok + 1))
@@ -46,5 +56,5 @@ else
     echo "unimplemented: unexpected $unimpl"
 fi
 
-echo "interop: $ok/3"
-[ "$ok" -eq 3 ]
+echo "interop: $ok/4"
+[ "$ok" -eq 4 ]
