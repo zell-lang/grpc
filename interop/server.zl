@@ -90,8 +90,8 @@ async func runClient(target string) void! {
     println("count:", n)
 
     var ss = c.OpenSend<EchoRequest, EchoReply>("test.Echo", "Sum", grpc.CallOptions{})
-    ss.Send(EchoRequest{Text: "ab"})
-    ss.Send(EchoRequest{Text: "cde"})
+    await ss.Send(EchoRequest{Text: "ab"})?
+    await ss.Send(EchoRequest{Text: "cde"})?
     var sum = await ss.CloseAndRecv()?
     println("sum:", sum.Text, sum.Count)
 

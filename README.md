@@ -41,10 +41,16 @@ var r = await c.Call<EchoRequest, EchoReply>("test.Echo", "Say", EchoRequest{Tex
   after the first message travels in the final trailers;
 - **client streaming**: `s.StreamIn<Q, R>(service, method, h)` where the
   handler reads `rs.Recv()` until `io.EOF` and returns the single reply;
-  `c.OpenSend<Q, R>(...).Send(q)` then `CloseAndRecv()`. The request body
-  is read incrementally when the `http.Server` runs with
-  `StreamBodies: true`, from the buffered body otherwise (the client
-  buffers its messages, as the `net.http` client sends a whole body);
+  `c.OpenSend<Q, R>(...)` then `await Send(q)` and `CloseAndRecv()`. The
+  request body streams through a channel-backed pipe — `Send` waits while
+  it is full, so a long stream keeps bounded memory — and the server reads
+  it incrementally under `StreamBodies`, from the buffered body otherwise;
+- **gzip replies**: `s.UseGzip()` compresses messages of a kilobyte and up
+  when the caller accepts gzip; the client decompresses unary and streamed
+  replies;
+- **reflection**: `grpc.reflection.v1alpha.ServerReflection` is registered
+  on every server; descriptors come from the compiled-in `@Proto`
+  metadata, so grpcurl lists, describes and calls without a `.proto`;
 - **statuses**: handlers return `grpc.NotFound(...)`, `InvalidArgument`,
   `PermissionDenied`, ... — anything else is `UNKNOWN`; clients get a
   `*StatusError` (`CodeOf(err)`, `errors.As`). Messages travel
@@ -69,8 +75,7 @@ toolchain.
 
 ## Not yet
 
-bidi streaming, interceptors, reflection (`grpc.reflection.v1alpha`), gzip
-responses, `grpc-web`, enum fields on decode (protobuf decodes enums in
+interceptors, `grpc-web`, enum fields on decode (protobuf decodes enums in
 neither direction yet).
 
 ## License

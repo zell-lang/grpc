@@ -317,8 +317,8 @@ async func sumCheck(streamBodies bool) void! {
     var serving = srv.Serve()
     var c = NewClient(srv.URL())
     var ss = c.OpenSend<EchoRequest, EchoReply>("test.Echo", "Sum", CallOptions{})
-    ss.Send(EchoRequest{Text: "ab"})
-    ss.Send(EchoRequest{Text: "cde"})
+    await ss.Send(EchoRequest{Text: "ab"})?
+    await ss.Send(EchoRequest{Text: "cde"})?
     var r = await ss.CloseAndRecv()?
     println(r.Text, r.Count)
     // no message at all: the handler's status comes back

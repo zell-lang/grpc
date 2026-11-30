@@ -1107,10 +1107,31 @@ struct Client {
         return openStream<Q, R>(this, service, method, req, o)
     }
 
-    // OpenSend starts the client-streaming method service/method: Send the
-    // request messages, then CloseAndRecv reads the single reply.
+    // OpenSend starts the client-streaming method service/method: the
+    // request body streams through a channel-backed pipe, so Send waits
+    // while the transport is behind; CloseAndRecv half-closes and reads
+    // the single reply.
     func OpenSend<Q, R>(service string, method string, o CallOptions) *SendStream<Q, R> {
-        return new SendStream<Q, R>{c: this, service: service, method: method, o: o}
+        var pipe = new callPipe{ch: task.Channel<[]byte>(8)}
+        var cr = http.NewRequest("POST", this.target + "/" + service + "/" + method)
+        cr.Header("Content-Type", "application/grpc")
+        cr.Header("TE", "trailers")
+        cr.Header("Grpc-Accept-Encoding", "gzip,identity")
+        if o.TimeoutMS > 0 {
+            cr.Header("Grpc-Timeout", strconv.Itoa(o.TimeoutMS) + "m")
+        }
+        for k, v in o.Metadata {
+            cr.Header(k, v)
+        }
+        cr.BodyStream(pipe)
+        return new SendStream<Q, R>{
+            c: this,
+            service: service,
+            method: method,
+            o: o,
+            out: pipe,
+            pending: startRequest(this, cr),
+        }
     }
 
     // OpenBidi starts the bidirectional method service/method: Send writes
@@ -1167,26 +1188,43 @@ func parseUnaryResponse<R>(res http.Response) R! {
     return protobuf.Decode<R>(msg)?
 }
 
-// SendStream sends the messages of a client-streaming call; they are
-// buffered until CloseAndRecv posts them (the reply is read then, as the
-// net.http client sends a whole body).
+// SendStream sends the messages of a client-streaming call: the request
+// body streams through a channel-backed pipe (Send waits while the pipe is
+// full — backpressure from the transport), CloseAndRecv half-closes the
+// request and reads the single reply.
 struct SendStream<Q, R> {
     c       *Client
     service string
     method  string
     o       CallOptions
-    body    []byte
+    out     *callPipe
+    pending Task<http.Response!>
     closed  bool
 
-    // Send appends one request message.
-    func Send(q Q) {
-        this.body = append(this.body, frameMessage(protobuf.Encode(q))...)
+    // Send writes one request message.
+    func Send(q Q) Task<void!> {
+        return sendPipe(this, q)
     }
 
-    // CloseAndRecv posts the messages and returns the reply.
+    // CloseAndRecv half-closes the request and returns the reply.
     func CloseAndRecv() Task<R!> {
         return closeAndRecv<Q, R>(this)
     }
+}
+
+func startRequest(c *Client, cr *http.ClientRequest) Task<http.Response!> {
+    // Send, not Stream: the request body streams through the pump either
+    // way, and the single reply is read whole into Body.
+    return c.inner.Send(cr)
+}
+
+async func sendPipe<Q, R>(s *SendStream<Q, R>, q Q) void! {
+    if s.closed {
+        return error("grpc: the send side is closed")
+    }
+    var frame = frameMessage(protobuf.Encode(q))
+    await s.out.ch.Send(frame)
+    return
 }
 
 async func closeAndRecv<Q, R>(s *SendStream<Q, R>) R! {
@@ -1194,18 +1232,11 @@ async func closeAndRecv<Q, R>(s *SendStream<Q, R>) R! {
         return statusErr(Code.Internal, "grpc: the stream is closed")
     }
     s.closed = true
-    var cr = http.NewRequest("POST", s.c.target + "/" + s.service + "/" + s.method)
-    cr.Header("Content-Type", "application/grpc")
-    cr.Header("TE", "trailers")
-    cr.Header("Grpc-Accept-Encoding", "gzip,identity")
-    if s.o.TimeoutMS > 0 {
-        cr.Header("Grpc-Timeout", strconv.Itoa(s.o.TimeoutMS) + "m")
+    var end []byte = []
+    await s.out.ch.Send(end)
+    var res = try await s.pending catch err {
+        return err
     }
-    for k, v in s.o.Metadata {
-        cr.Header(k, v)
-    }
-    cr.Body(strings.FromBytes(s.body))
-    var res = await s.c.inner.Send(cr)?
     return parseUnaryResponse<R>(res)?
 }
 
