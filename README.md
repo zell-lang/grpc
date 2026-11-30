@@ -39,6 +39,12 @@ var r = await c.Call<EchoRequest, EchoReply>("test.Echo", "Say", EchoRequest{Tex
   `st.Send(reply)`; the client reads the replies with
   `c.OpenStream<Q, R>(...).Recv()` until `io.EOF`, and a status returned
   after the first message travels in the final trailers;
+- **client streaming**: `s.StreamIn<Q, R>(service, method, h)` where the
+  handler reads `rs.Recv()` until `io.EOF` and returns the single reply;
+  `c.OpenSend<Q, R>(...).Send(q)` then `CloseAndRecv()`. The request body
+  is read incrementally when the `http.Server` runs with
+  `StreamBodies: true`, from the buffered body otherwise (the client
+  buffers its messages, as the `net.http` client sends a whole body);
 - **statuses**: handlers return `grpc.NotFound(...)`, `InvalidArgument`,
   `PermissionDenied`, ... — anything else is `UNKNOWN`; clients get a
   `*StatusError` (`CodeOf(err)`, `errors.As`). Messages travel
@@ -55,16 +61,17 @@ var r = await c.Call<EchoRequest, EchoReply>("test.Echo", "Say", EchoRequest{Tex
 
 `scripts/interop.sh` runs [grpcurl](https://github.com/fullstorydev/grpcurl)
 against `interop/server.zl` with `interop/echo.proto`: a successful call, a
-server-streaming call (three messages), a `NOT_FOUND` status and an
-`UNIMPLEMENTED` for a method the server does not register. This is the
-acceptance test of the wire format — pass `ZELL=...` and `ZELL_TARGETS=...`
-to test a local toolchain.
+server-streaming call (three messages), a client-streaming call (two
+messages, one reply), a `NOT_FOUND` status and an `UNIMPLEMENTED` for a
+method the server does not register. This is the acceptance test of the
+wire format — pass `ZELL=...` and `ZELL_TARGETS=...` to test a local
+toolchain.
 
 ## Not yet
 
-client and bidi streaming, interceptors, reflection
-(`grpc.reflection.v1alpha`), gzip responses, `grpc-web`, enum fields on
-decode (protobuf decodes enums in neither direction yet).
+bidi streaming, interceptors, reflection (`grpc.reflection.v1alpha`), gzip
+responses, `grpc-web`, enum fields on decode (protobuf decodes enums in
+neither direction yet).
 
 ## License
 

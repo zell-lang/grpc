@@ -16,6 +16,8 @@ service Echo {
     rpc Say(EchoRequest) returns (EchoReply);
     // Server streaming: one reply per character of text.
     rpc Count(EchoRequest) returns (stream EchoReply);
+    // Client streaming: a reply with the total length of the messages.
+    rpc Sum(stream EchoRequest) returns (EchoReply);
     // Declared here, not registered on the server: grpcurl sends the call
     // and expects UNIMPLEMENTED.
     rpc Missing(EchoRequest) returns (EchoReply);

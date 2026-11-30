@@ -242,3 +242,64 @@ async func ExampleServerStream() {
     // first
     // 5 grpc: NOT_FOUND: stop here
 }
+
+async func sumHandler(c *Call, rs *RecvStream<EchoRequest>) EchoReply! {
+    var total = 0
+    var n = 0
+    for {
+        var m EchoRequest
+        try {
+            m = await rs.Recv()?
+        } catch err {
+            if errors.Is(err, io.EOF) {
+                break
+            }
+            return err
+        }
+        total += len(m.Text)
+        n += 1
+    }
+    if n == 0 {
+        return InvalidArgument("no messages")
+    }
+    return EchoReply{Text: "sum", Count: int32(total)}
+}
+
+async func sumCheck(streamBodies bool) void! {
+    var s = NewServer()
+    s.StreamIn<EchoRequest, EchoReply>("test.Echo", "Sum", sumHandler)
+    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true, StreamBodies: streamBodies}
+    srv.Listen()?
+    var serving = srv.Serve()
+    var c = NewClient(srv.URL())
+    var ss = c.OpenSend<EchoRequest, EchoReply>("test.Echo", "Sum", CallOptions{})
+    ss.Send(EchoRequest{Text: "ab"})
+    ss.Send(EchoRequest{Text: "cde"})
+    var r = await ss.CloseAndRecv()?
+    println(r.Text, r.Count)
+    // no message at all: the handler's status comes back
+    var none = c.OpenSend<EchoRequest, EchoReply>("test.Echo", "Sum", CallOptions{})
+    try {
+        var _ = await none.CloseAndRecv()?
+        println("no error")
+    } catch err {
+        println(CodeOf(err), err.Message())
+    }
+    await srv.Shutdown()
+    await serving?
+}
+
+async func ExampleClientStream() {
+    try {
+        // the body read incrementally (Server.StreamBodies) and buffered
+        await sumCheck(true)?
+        await sumCheck(false)?
+    } catch err {
+        println("unexpected:", err.Message())
+    }
+    // Output:
+    // sum 5
+    // 3 grpc: INVALID_ARGUMENT: no messages
+    // sum 5
+    // 3 grpc: INVALID_ARGUMENT: no messages
+}

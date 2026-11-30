@@ -30,11 +30,34 @@ async func Count(c *grpc.Call, req EchoRequest, st *grpc.Stream<EchoReply>) void
     }
 }
 
+async func Sum(c *grpc.Call, rs *grpc.RecvStream<EchoRequest>) EchoReply! {
+    var total = 0
+    var n = 0
+    for {
+        var m EchoRequest
+        try {
+            m = await rs.Recv()?
+        } catch err {
+            if errors.Is(err, io.EOF) {
+                break
+            }
+            return err
+        }
+        total += len(m.Text)
+        n += 1
+    }
+    if n == 0 {
+        return grpc.InvalidArgument("no messages")
+    }
+    return EchoReply{Text: "sum", Count: int32(total)}
+}
+
 async func main() void! {
     var s = grpc.NewServer()
     s.Handle<EchoRequest, EchoReply>("test.Echo", "Say", Say)
     s.Stream<EchoRequest, EchoReply>("test.Echo", "Count", Count)
-    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true}
+    s.StreamIn<EchoRequest, EchoReply>("test.Echo", "Sum", Sum)
+    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true, StreamBodies: true}
     srv.Listen()?
     var serving = srv.Serve()
     io.Eprintln(fmt.Format("port {0}", srv.Port()))

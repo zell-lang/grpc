@@ -241,9 +241,10 @@ struct Call {
 
 // Server is a net.http handler serving registered unary and streaming methods.
 struct Server {
-    handlers map[string]func(*Call, []byte) Task<reply>
-    streams  map[string]func(*Call, []byte, *http.Response) Task<reply>
-    health   bool
+    handlers  map[string]func(*Call, []byte) Task<reply>
+    streams   map[string]func(*Call, []byte, *http.Response) Task<reply>
+    streamIns map[string]func(*Call, *http.Request) Task<reply>
+    health    bool
 
     // Serve handles one gRPC call (net.http.Handler).
     func Serve(req *http.Request, res *http.Response) Task<void!> {
@@ -265,6 +266,17 @@ struct Server {
     func Stream<Q, R>(service string, method string, h func(*Call, Q, *Stream<R>) Task<void!>) *Server {
         this.streams[service + "/" + method] = func(c *Call, body []byte, res *http.Response) Task<reply> {
             return invokeStream<Q, R>(h, c, body, res)
+        }
+        return this
+    }
+
+    // StreamIn registers a client-streaming method: the handler reads the
+    // request messages from rs until io.EOF and returns the single reply.
+    // The body is read incrementally when the http.Server runs with
+    // StreamBodies, from the buffered body otherwise.
+    func StreamIn<Q, R>(service string, method string, h func(*Call, *RecvStream<Q>) Task<R!>) *Server {
+        this.streamIns[service + "/" + method] = func(c *Call, req *http.Request) Task<reply> {
+            return invokeStreamIn<Q, R>(h, c, req)
         }
         return this
     }
@@ -297,6 +309,7 @@ func NewServer() *Server {
     var s = new Server{
         handlers: map[string]func(*Call, []byte) Task<reply>{},
         streams: map[string]func(*Call, []byte, *http.Response) Task<reply>{},
+        streamIns: map[string]func(*Call, *http.Request) Task<reply>{},
         health: true,
     }
     s.Handle<HealthCheckRequest, HealthCheckResponse>("grpc.health.v1.Health", "Check", healthCheck)
@@ -359,6 +372,104 @@ async func invokeStream<Q, R>(
     return out
 }
 
+// RecvStream receives the messages of a client-streaming call; the handler
+// reads until io.EOF.
+struct RecvStream<Q> {
+    reader *http.RequestBody
+    body   []byte
+    pos    int
+    buf    []byte
+    done   bool
+
+    // Recv returns the next request message; io.EOF after the last one.
+    func Recv() Task<Q!> {
+        return recvRequest<Q>(this)
+    }
+}
+
+// The next piece of the request body (empty at its end).
+func requestPiece<Q>(s *RecvStream<Q>) Task<[]byte!> {
+    return requestPieceTask<Q>(s)
+}
+
+async func requestPieceTask<Q>(s *RecvStream<Q>) []byte! {
+    if s.reader != nil {
+        return await s.reader.Read(65536)?
+    }
+    if s.pos >= len(s.body) {
+        return []
+    }
+    var end = s.pos + 65536
+    if end > len(s.body) {
+        end = len(s.body)
+    }
+    var piece = s.body[s.pos..end]
+    s.pos = end
+    return piece
+}
+
+async func recvRequest<Q>(s *RecvStream<Q>) Q! {
+    if s.done {
+        return io.EOF
+    }
+    var eof = false
+    for len(s.buf) < 5 {
+        var piece = await requestPiece(s)?
+        if len(piece) == 0 {
+            eof = true
+            break
+        }
+        s.buf = append(s.buf, piece...)
+    }
+    if eof {
+        s.done = true
+        if len(s.buf) != 0 {
+            return StatusError{Code: int(Code.Internal), Msg: "grpc: truncated message frame"}
+        }
+        return io.EOF
+    }
+    if s.buf[0] != 0 {
+        s.done = true
+        return StatusError{Code: int(Code.Internal), Msg: "grpc: compressed messages are not supported"}
+    }
+    var n = int(s.buf[1]) << 24 | int(s.buf[2]) << 16 | int(s.buf[3]) << 8 | int(s.buf[4])
+    for len(s.buf) < 5 + n {
+        var piece = await requestPiece(s)?
+        if len(piece) == 0 {
+            s.done = true
+            return StatusError{Code: int(Code.Internal), Msg: "grpc: truncated message"}
+        }
+        s.buf = append(s.buf, piece...)
+    }
+    var msg = s.buf[5..5 + n]
+    s.buf = s.buf[5 + n..]
+    return protobuf.Decode<Q>(msg)?
+}
+
+async func invokeStreamIn<Q, R>(h func(*Call, *RecvStream<Q>) Task<R!>, c *Call, req *http.Request) reply {
+    var out = reply{}
+    var rs = new RecvStream<Q>{}
+    if req.Reader != nil {
+        rs.reader = req.Reader
+    } else {
+        rs.body = strings.Bytes(req.Body)
+    }
+    try {
+        var v = await h(c, rs)?
+        out.Body = protobuf.Encode(v)
+    } catch err {
+        var se StatusError
+        if errors.As(err, &se) {
+            out.Code = se.Code
+            out.Msg = se.Msg
+        } else {
+            out.Code = CodeOf(err)
+            out.Msg = err.Message()
+        }
+    }
+    return out
+}
+
 // The health service (grpc.health.v1). Status is the enum as an integer:
 // 1 SERVING, 2 NOT_SERVING, 3 SERVICE_UNKNOWN (0 is UNKNOWN).
 struct HealthCheckRequest {
@@ -411,6 +522,16 @@ async func invoke<Q, R>(h func(*Call, Q) Task<R!>, c *Call, body []byte) reply {
     return out
 }
 
+// requestBody reads the whole request body: through the stream when the
+// http.Server runs with StreamBodies (then Request.Body is empty), the
+// buffered body otherwise.
+async func requestBody(req *http.Request) string! {
+    if req.Reader != nil {
+        return await req.Reader.ReadAll()?
+    }
+    return req.Body
+}
+
 async func serveCall(s *Server, req *http.Request, res *http.Response) void! {
     var ct = req.Header("Content-Type")
     if !strings.HasPrefix(ct, "application/grpc") {
@@ -421,19 +542,31 @@ async func serveCall(s *Server, req *http.Request, res *http.Response) void! {
     res.SetHeader("Content-Type", "application/grpc")
     var fn = s.handlers[path]
     var stfn = s.streams[path]
+    var sin = s.streamIns[path]
     if req.Method != "POST" {
         writeStatus(res, int(Code.Unimplemented), "grpc: " + req.Method + " is not supported")
         return
     }
-    if fn == nil && stfn == nil {
+    if fn == nil && stfn == nil && sin == nil {
         writeStatus(res, int(Code.Unimplemented), "grpc: unknown method " + path)
         return
     }
     var c = new Call{Path: path, Metadata: req.Headers}
+    if sin != nil {
+        var sinout = await sin(c, req)
+        if sinout.Code != int(Code.Ok) {
+            writeStatus(res, sinout.Code, sinout.Msg)
+            return
+        }
+        res.Body = strings.FromBytes(frameMessage(sinout.Body))
+        res.SetTrailer("Grpc-Status", "0")
+        return
+    }
     var body []byte = []
     var hasOne = false
     try {
-        var (payload, ok) = unframeMessage(strings.Bytes(req.Body))?
+        var whole = await requestBody(req)?
+        var (payload, ok) = unframeMessage(strings.Bytes(whole))?
         body = payload
         hasOne = ok
     } catch err {
@@ -506,6 +639,12 @@ struct Client {
     func OpenStream<Q, R>(service string, method string, req Q, o CallOptions) Task<*ClientStream<R>!> {
         return openStream<Q, R>(this, service, method, req, o)
     }
+
+    // OpenSend starts the client-streaming method service/method: Send the
+    // request messages, then CloseAndRecv reads the single reply.
+    func OpenSend<Q, R>(service string, method string, o CallOptions) *SendStream<Q, R> {
+        return new SendStream<Q, R>{c: this, service: service, method: method, o: o}
+    }
 }
 
 // NewClient returns a client for target.
@@ -520,6 +659,12 @@ func NewClient(target string) *Client {
 async func call<Q, R>(c *Client, service string, method string, req Q, o CallOptions) R! {
     var cr = buildRequest<Q>(c, service, method, req, o)
     var res = await c.inner.Send(cr)?
+    return parseUnaryResponse<R>(res)?
+}
+
+// parseUnaryResponse reads the single reply of a call: the status from the
+// trailers first, then the message.
+func parseUnaryResponse<R>(res http.Response) R! {
     if res.Status != 200 {
         if res.Status == 504 {
             return statusErr(Code.DeadlineExceeded, "the server answered 504")
@@ -540,6 +685,48 @@ async func call<Q, R>(c *Client, service string, method string, req Q, o CallOpt
         return StatusError{Code: int(Code.Internal), Msg: "the response has no message"}
     }
     return protobuf.Decode<R>(msg)?
+}
+
+// SendStream sends the messages of a client-streaming call; they are
+// buffered until CloseAndRecv posts them (the reply is read then, as the
+// net.http client sends a whole body).
+struct SendStream<Q, R> {
+    c       *Client
+    service string
+    method  string
+    o       CallOptions
+    body    []byte
+    closed  bool
+
+    // Send appends one request message.
+    func Send(q Q) {
+        this.body = append(this.body, frameMessage(protobuf.Encode(q))...)
+    }
+
+    // CloseAndRecv posts the messages and returns the reply.
+    func CloseAndRecv() Task<R!> {
+        return closeAndRecv<Q, R>(this)
+    }
+}
+
+async func closeAndRecv<Q, R>(s *SendStream<Q, R>) R! {
+    if s.closed {
+        return statusErr(Code.Internal, "grpc: the stream is closed")
+    }
+    s.closed = true
+    var cr = http.NewRequest("POST", s.c.target + "/" + s.service + "/" + s.method)
+    cr.Header("Content-Type", "application/grpc")
+    cr.Header("TE", "trailers")
+    cr.Header("Grpc-Accept-Encoding", "identity")
+    if s.o.TimeoutMS > 0 {
+        cr.Header("Grpc-Timeout", strconv.Itoa(s.o.TimeoutMS) + "m")
+    }
+    for k, v in s.o.Metadata {
+        cr.Header(k, v)
+    }
+    cr.Body(strings.FromBytes(s.body))
+    var res = await s.c.inner.Send(cr)?
+    return parseUnaryResponse<R>(res)?
 }
 
 // buildRequest makes the HTTP/2 request of a call: headers, metadata, the

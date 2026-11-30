@@ -40,6 +40,14 @@ else
     echo "count: unexpected (messages=$lines) $stream"
 fi
 
+sum=$(printf '{"text": "ab"}\n{"text": "cde"}\n' | grpcurl -plaintext -import-path . -proto echo.proto -d @ "127.0.0.1:$port" test.Echo/Sum 2>&1 || true)
+if echo "$sum" | grep -q '"sum"' && echo "$sum" | grep -q '"count": 5'; then
+    ok=$((ok + 1))
+    echo "sum: $(echo "$sum" | tr '\n' ' ' | head -c 80)"
+else
+    echo "sum: unexpected $sum"
+fi
+
 err=$(grpcurl -plaintext -import-path . -proto echo.proto -d '{"text": ""}' "127.0.0.1:$port" test.Echo/Say 2>&1 || true)
 if echo "$err" | grep -q 'NotFound'; then
     ok=$((ok + 1))
@@ -56,5 +64,5 @@ else
     echo "unimplemented: unexpected $unimpl"
 fi
 
-echo "interop: $ok/4"
-[ "$ok" -eq 4 ]
+echo "interop: $ok/5"
+[ "$ok" -eq 5 ]
