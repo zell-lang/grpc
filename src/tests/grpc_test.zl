@@ -303,3 +303,69 @@ async func ExampleClientStream() {
     // sum 5
     // 3 grpc: INVALID_ARGUMENT: no messages
 }
+
+// The frames of a response body, decoded as EchoReply messages.
+func repliesOf(body []byte) []EchoReply! {
+    var out []EchoReply = []
+    var pos = 0
+    for pos < len(body) {
+        if pos + 5 > len(body) || body[pos] != 0 {
+            return error("bad frame at " + strconv.Itoa(pos))
+        }
+        var n = int(body[pos + 1]) << 24 | int(body[pos + 2]) << 16 | int(body[pos + 3]) << 8 | int(body[pos + 4])
+        if pos + 5 + n > len(body) {
+            return error("truncated message at " + strconv.Itoa(pos))
+        }
+        out = append(out, protobuf.Decode<EchoReply>(body[pos + 5..pos + 5 + n])?)
+        pos = pos + 5 + n
+    }
+    return out
+}
+
+async func chatHandler(c *Call, rs *RecvStream<EchoRequest>, st *Stream<EchoReply>) void! {
+    for {
+        var m EchoRequest
+        try {
+            m = await rs.Recv()?
+        } catch err {
+            if errors.Is(err, io.EOF) {
+                return
+            }
+            return err
+        }
+        await st.Send(EchoReply{Text: "echo:" + m.Text})?
+    }
+}
+
+async func runBidi() void! {
+    var s = NewServer()
+    s.Bidi<EchoRequest, EchoReply>("test.Echo", "Chat", chatHandler)
+    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true, StreamBodies: true}
+    srv.Listen()?
+    var serving = srv.Serve()
+    var t = http.Transport{H2C: true}
+    var cl = http.Client{Transport: &t}
+    var req = http.NewRequest("POST", srv.URL() + "/test.Echo/Chat")
+    req.Header("Content-Type", "application/grpc")
+    var body = ""
+    body += strings.FromBytes(frameMessage(protobuf.Encode(EchoRequest{Text: "a"})))
+    body += strings.FromBytes(frameMessage(protobuf.Encode(EchoRequest{Text: "bb"})))
+    req.Body(body)
+    var res = await cl.Send(req)?
+    println(res.Status, res.Trailer("Grpc-Status"))
+    var rs = repliesOf(strings.Bytes(res.Body))?
+    println(len(rs), rs[0].Text, rs[1].Text)
+    await srv.Shutdown()
+    await serving?
+}
+
+async func ExampleBidi() {
+    try {
+        await runBidi()?
+    } catch err {
+        println("unexpected:", err.Message())
+    }
+    // Output:
+    // 200 0
+    // 2 echo:a echo:bb
+}

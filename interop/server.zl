@@ -52,11 +52,27 @@ async func Sum(c *grpc.Call, rs *grpc.RecvStream<EchoRequest>) EchoReply! {
     return EchoReply{Text: "sum", Count: int32(total)}
 }
 
+async func Chat(c *grpc.Call, rs *grpc.RecvStream<EchoRequest>, st *grpc.Stream<EchoReply>) void! {
+    for {
+        var m EchoRequest
+        try {
+            m = await rs.Recv()?
+        } catch err {
+            if errors.Is(err, io.EOF) {
+                return
+            }
+            return err
+        }
+        await st.Send(EchoReply{Text: "echo:" + m.Text})?
+    }
+}
+
 async func main() void! {
     var s = grpc.NewServer()
     s.Handle<EchoRequest, EchoReply>("test.Echo", "Say", Say)
     s.Stream<EchoRequest, EchoReply>("test.Echo", "Count", Count)
     s.StreamIn<EchoRequest, EchoReply>("test.Echo", "Sum", Sum)
+    s.Bidi<EchoRequest, EchoReply>("test.Echo", "Chat", Chat)
     var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true, StreamBodies: true}
     srv.Listen()?
     var serving = srv.Serve()

@@ -48,6 +48,14 @@ else
     echo "sum: unexpected $sum"
 fi
 
+chat=$(printf '{"text": "a"}\n{"text": "b"}\n' | grpcurl -plaintext -import-path . -proto echo.proto -d @ "127.0.0.1:$port" test.Echo/Chat 2>&1 || true)
+if echo "$chat" | grep -q '"echo:a"' && echo "$chat" | grep -q '"echo:b"'; then
+    ok=$((ok + 1))
+    echo "chat: $(echo "$chat" | grep -o '"echo:[ab]"' | tr '\n' ' ')"
+else
+    echo "chat: unexpected $chat"
+fi
+
 err=$(grpcurl -plaintext -import-path . -proto echo.proto -d '{"text": ""}' "127.0.0.1:$port" test.Echo/Say 2>&1 || true)
 if echo "$err" | grep -q 'NotFound'; then
     ok=$((ok + 1))
@@ -64,5 +72,5 @@ else
     echo "unimplemented: unexpected $unimpl"
 fi
 
-echo "interop: $ok/5"
-[ "$ok" -eq 5 ]
+echo "interop: $ok/6"
+[ "$ok" -eq 6 ]

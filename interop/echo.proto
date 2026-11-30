@@ -18,6 +18,8 @@ service Echo {
     rpc Count(EchoRequest) returns (stream EchoReply);
     // Client streaming: a reply with the total length of the messages.
     rpc Sum(stream EchoRequest) returns (EchoReply);
+    // Bidirectional: every request message is echoed back at once.
+    rpc Chat(stream EchoRequest) returns (stream EchoReply);
     // Declared here, not registered on the server: grpcurl sends the call
     // and expects UNIMPLEMENTED.
     rpc Missing(EchoRequest) returns (EchoReply);

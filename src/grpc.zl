@@ -244,6 +244,7 @@ struct Server {
     handlers  map[string]func(*Call, []byte) Task<reply>
     streams   map[string]func(*Call, []byte, *http.Response) Task<reply>
     streamIns map[string]func(*Call, *http.Request) Task<reply>
+    bidis     map[string]func(*Call, *http.Request, *http.Response) Task<reply>
     health    bool
 
     // Serve handles one gRPC call (net.http.Handler).
@@ -281,6 +282,17 @@ struct Server {
         return this
     }
 
+    // Bidi registers a bidirectional-streaming method: the handler reads
+    // requests from rs and writes replies with st.Send, in any order. The
+    // request is read incrementally under StreamBodies (grpcurl and other
+    // peers interleave), from the buffered body otherwise.
+    func Bidi<Q, R>(service string, method string, h func(*Call, *RecvStream<Q>, *Stream<R>) Task<void!>) *Server {
+        this.bidis[service + "/" + method] = func(c *Call, req *http.Request, res *http.Response) Task<reply> {
+            return invokeBidi<Q, R>(h, c, req, res)
+        }
+        return this
+    }
+
     // SetHealth marks the service as serving in grpc.health.v1 (Check and
     // the default overall status). Returning from NOT_SERVING to SERVING
     // again is up to the application.
@@ -310,6 +322,7 @@ func NewServer() *Server {
         handlers: map[string]func(*Call, []byte) Task<reply>{},
         streams: map[string]func(*Call, []byte, *http.Response) Task<reply>{},
         streamIns: map[string]func(*Call, *http.Request) Task<reply>{},
+        bidis: map[string]func(*Call, *http.Request, *http.Response) Task<reply>{},
         health: true,
     }
     s.Handle<HealthCheckRequest, HealthCheckResponse>("grpc.health.v1.Health", "Check", healthCheck)
@@ -522,6 +535,36 @@ async func invoke<Q, R>(h func(*Call, Q) Task<R!>, c *Call, body []byte) reply {
     return out
 }
 
+async func invokeBidi<Q, R>(
+    h func(*Call, *RecvStream<Q>, *Stream<R>) Task<void!>,
+    c *Call,
+    req *http.Request,
+    res *http.Response,
+) reply {
+    var out = reply{}
+    var rs = new RecvStream<Q>{}
+    if req.Reader != nil {
+        rs.reader = req.Reader
+    } else {
+        rs.body = strings.Bytes(req.Body)
+    }
+    var st = new Stream<R>{res: res}
+    try {
+        await h(c, rs, st)?
+    } catch err {
+        var se StatusError
+        if errors.As(err, &se) {
+            out.Code = se.Code
+            out.Msg = se.Msg
+        } else {
+            out.Code = CodeOf(err)
+            out.Msg = err.Message()
+        }
+    }
+    out.Started = st.sent
+    return out
+}
+
 // requestBody reads the whole request body: through the stream when the
 // http.Server runs with StreamBodies (then Request.Body is empty), the
 // buffered body otherwise.
@@ -543,15 +586,32 @@ async func serveCall(s *Server, req *http.Request, res *http.Response) void! {
     var fn = s.handlers[path]
     var stfn = s.streams[path]
     var sin = s.streamIns[path]
+    var bidi = s.bidis[path]
     if req.Method != "POST" {
         writeStatus(res, int(Code.Unimplemented), "grpc: " + req.Method + " is not supported")
         return
     }
-    if fn == nil && stfn == nil && sin == nil {
+    if fn == nil && stfn == nil && sin == nil && bidi == nil {
         writeStatus(res, int(Code.Unimplemented), "grpc: unknown method " + path)
         return
     }
     var c = new Call{Path: path, Metadata: req.Headers}
+    if bidi != nil {
+        var bout = await bidi(c, req, res)
+        if bout.Code != int(Code.Ok) {
+            if bout.Started {
+                res.SetTrailer("Grpc-Status", strconv.Itoa(bout.Code))
+                if bout.Msg != "" {
+                    res.SetTrailer("Grpc-Message", encodeMessage(bout.Msg))
+                }
+                return
+            }
+            writeStatus(res, bout.Code, bout.Msg)
+            return
+        }
+        res.SetTrailer("Grpc-Status", "0")
+        return
+    }
     if sin != nil {
         var sinout = await sin(c, req)
         if sinout.Code != int(Code.Ok) {
