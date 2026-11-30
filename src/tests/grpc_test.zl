@@ -19,9 +19,9 @@ func ExampleFrames() {
     var f = frameMessage([0x08, 0x96])
     println(encoding.hex.Encode(f))
     try {
-        var (msg, ok) = unframeMessage(f)?
-        println(ok, encoding.hex.Encode(msg))
-        var (_, none) = unframeMessage([])?
+        var (msg, compressed, ok) = unframeMessage(f)?
+        println(ok, compressed, encoding.hex.Encode(msg))
+        var (_, _, none) = unframeMessage([])?
         println(none)
     } catch err {
         println("error:", err.Message())
@@ -34,9 +34,53 @@ func ExampleFrames() {
     }
     // Output:
     // 00000000020896
-    // true 0896
+    // true false 0896
     // false
     // grpc: truncated message frame
+}
+
+func ExampleGzipFrames() {
+    var big = strings.Repeat("hello ", 500)
+    var f = frameCompressed(strings.Bytes(big))
+    println(f[0], len(f) < 5 + len(big))
+    try {
+        var (msg, compressed, ok) = unframeMessage(f)?
+        println(compressed, ok, strings.FromBytes(compress.gzip.Decompress(msg)?) == big)
+    } catch err {
+        println("error:", err.Message())
+    }
+    // Output:
+    // 1 true
+    // true true true
+}
+
+async func runGzip() void! {
+    var big = strings.Repeat("abcdefgh", 2000)
+    var s = NewServer()
+    s.UseGzip()
+    s.Handle<EchoRequest, EchoReply>("test.Echo", "Big", func(c *Call, req EchoRequest) Task<EchoReply!> {
+        return (async func() EchoReply! {
+            return EchoReply{Text: big, Count: int32(len(big))}
+        })()
+    })
+    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true}
+    srv.Listen()?
+    var serving = srv.Serve()
+    var c = NewClient(srv.URL())
+    var r = await c.Call<EchoRequest, EchoReply>("test.Echo", "Big", EchoRequest{Text: "x"}, CallOptions{})?
+    println(len(r.Text), r.Text == big)
+    await srv.Shutdown()
+    await serving?
+}
+
+async func ExampleGzip() {
+    try {
+        await runGzip()?
+    } catch err {
+        println("unexpected:", err.Message())
+    }
+    // Output:
+    // 16000 true
 }
 
 func ExampleMessageEncoding() {
