@@ -1,0 +1,34 @@
+// Type-checks the stubs that grpc-gen writes for interop/echo.proto: the
+// handlers below are what the generated RegisterEcho expects.
+namespace gencheck
+
+import grpc
+import io
+
+async func say(c *grpc.Call, req EchoRequest) EchoReply! {
+    return EchoReply{Text: req.Text + "!", Count: int32(len(req.Text))}
+}
+
+async func count(c *grpc.Call, req EchoRequest, st *grpc.Stream<EchoReply>) void! {
+    await st.Send(EchoReply{Text: req.Text + "!"})?
+}
+
+async func sum(c *grpc.Call, rs *grpc.RecvStream<EchoRequest>) EchoReply! {
+    return EchoReply{Text: "sum"}
+}
+
+async func chat(c *grpc.Call, rs *grpc.RecvStream<EchoRequest>, st *grpc.Stream<EchoReply>) void! {
+    return
+}
+
+async func missing(c *grpc.Call, req EchoRequest) EchoReply! {
+    return grpc.Unimplemented("missing")
+}
+
+async func main() void! {
+    var s = grpc.NewServer()
+    RegisterEcho(s, say, count, sum, chat, missing)
+    var c = NewEchoClient(grpc.NewClient("http://127.0.0.1:0"))
+    var _ = c
+    println("generated stubs compile")
+}

@@ -1,0 +1,354 @@
+// A proto3 reader: syntax, package, imports (skipped), messages, enums and
+// services. Enough for a gRPC service definition; oneof, nested
+// declarations and extensions are reported as not supported yet.
+namespace grpcgen
+
+struct pField {
+    name     string
+    // typ as written: "string", "EchoRequest", "map<string,int32>"
+    typ      string
+    num      int
+    repeated bool
+}
+
+struct pMessage {
+    name   string
+    fields []pField
+}
+
+struct pEnum {
+    name   string
+    values []string
+    nums   []int
+}
+
+struct pRpc {
+    name         string
+    input        string
+    output       string
+    clientStream bool
+    serverStream bool
+}
+
+struct pService {
+    name string
+    rpcs []pRpc
+}
+
+struct pFile {
+    pkg      string
+    messages []pMessage
+    enums    []pEnum
+    services []pService
+}
+
+func isAlpha(c int) bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+func isDigit(c int) bool {
+    return c >= 48 && c <= 57
+}
+
+func isIdent(c int) bool {
+    return isAlpha(c) || isDigit(c)
+}
+
+// A cursor over the source: whitespace and comments are skipped, the words
+// are identifiers (dots allowed inside, so "test.Echo" is one word),
+// numbers (a leading '-' allowed) and single punctuation characters.
+struct scanner {
+    src  string
+    pos  int
+    line int
+
+    func skipSpace() void! {
+        for this.pos < len(this.src) {
+            var c = int(this.src[this.pos])
+            if c == 32 || c == 9 || c == 13 {
+                this.pos += 1
+                continue
+            }
+            if c == 10 {
+                this.line += 1
+                this.pos += 1
+                continue
+            }
+            if c == 47 && this.pos + 1 < len(this.src) {
+                var n = int(this.src[this.pos + 1])
+                if n == 47 {
+                    for this.pos < len(this.src) && int(this.src[this.pos]) != 10 {
+                        this.pos += 1
+                    }
+                    continue
+                }
+                if n == 42 {
+                    this.pos += 2
+                    for this.pos + 1 < len(this.src) {
+                        if int(this.src[this.pos]) == 10 {
+                            this.line += 1
+                        }
+                        if int(this.src[this.pos]) == 42 && int(this.src[this.pos + 1]) == 47 {
+                            this.pos += 2
+                            break
+                        }
+                        this.pos += 1
+                    }
+                    continue
+                }
+            }
+            return
+        }
+    }
+
+    func word() string! {
+        this.skipSpace()?
+        if this.pos >= len(this.src) {
+            return ""
+        }
+        var start = this.pos
+        var c = int(this.src[this.pos])
+        if isAlpha(c) {
+            this.pos += 1
+            for this.pos < len(this.src) {
+                var d = int(this.src[this.pos])
+                if isIdent(d) {
+                    this.pos += 1
+                    continue
+                }
+                if d == 46 && this.pos + 1 < len(this.src) && isAlpha(int(this.src[this.pos + 1])) {
+                    this.pos += 1
+                    continue
+                }
+                break
+            }
+            return this.src[start..this.pos]
+        }
+        if isDigit(c) || c == 45 {
+            this.pos += 1
+            for this.pos < len(this.src) && isDigit(int(this.src[this.pos])) {
+                this.pos += 1
+            }
+            return this.src[start..this.pos]
+        }
+        this.pos += 1
+        return this.src[start..this.pos]
+    }
+
+    // peek is the next word without consuming it.
+    func peek() string! {
+        var save = this.pos
+        var saveLine = this.line
+        var w = this.word()?
+        this.pos = save
+        this.line = saveLine
+        return w
+    }
+
+    func expect(w string) void! {
+        var got = this.word()?
+        if got != w {
+            return error("proto: expected " + strconv.Quote(w) + ", found " + strconv.Quote(got) + " at line " + strconv.Itoa(this.line))
+        }
+    }
+}
+
+// parse reads a .proto source.
+func parse(src string) pFile! {
+    var f = pFile{}
+    var s = new scanner{src: src, line: 1}
+    for {
+        var w = s.word()?
+        if w == "" {
+            return f
+        }
+        if w == "syntax" || w == "import" || w == "option" {
+            skipStmt(s)?
+            continue
+        }
+        if w == "package" {
+            f.pkg = s.word()?
+            s.expect(";")?
+            continue
+        }
+        if w == "message" {
+            f.messages = append(f.messages, parseMessage(s)?)
+            continue
+        }
+        if w == "enum" {
+            f.enums = append(f.enums, parseEnum(s)?)
+            continue
+        }
+        if w == "service" {
+            f.services = append(f.services, parseService(s)?)
+            continue
+        }
+        return error("proto: unexpected " + strconv.Quote(w) + " at line " + strconv.Itoa(s.line))
+    }
+}
+
+// skipStmt skips a statement up to ';' or a whole {..} block.
+func skipStmt(s *scanner) void! {
+    var depth = 0
+    for {
+        var w = s.word()?
+        if w == "" {
+            return
+        }
+        if w == ";" && depth == 0 {
+            return
+        }
+        if w == "{" {
+            depth += 1
+            continue
+        }
+        if w == "}" {
+            depth -= 1
+            if depth <= 0 {
+                return
+            }
+        }
+    }
+}
+
+// skipBracket skips the rest of a [..] option list (the '[' is consumed).
+func skipBracket(s *scanner) void! {
+    var depth = 0
+    for {
+        var w = s.word()?
+        if w == "" {
+            return
+        }
+        if w == "]" && depth == 0 {
+            return
+        }
+        if w == "[" {
+            depth += 1
+        }
+        if w == "]" {
+            depth -= 1
+        }
+    }
+}
+
+func parseMessage(s *scanner) pMessage! {
+    var m = pMessage{name: s.word()?}
+    s.expect("{")?
+    for {
+        var w = s.word()?
+        if w == "" {
+            return error("proto: message " + m.name + " is not closed")
+        }
+        if w == "}" {
+            return m
+        }
+        if w == "option" || w == "reserved" {
+            skipStmt(s)?
+            continue
+        }
+        if w == "message" || w == "enum" {
+            return error("proto: nested declarations are not supported yet (in " + m.name + ")")
+        }
+        if w == "oneof" {
+            return error("proto: oneof is not supported yet (in " + m.name + ")")
+        }
+        var repeated = false
+        var typ = w
+        if w == "repeated" {
+            repeated = true
+            typ = s.word()?
+        }
+        if s.peek()? == "<" {
+            s.expect("<")?
+            var k = s.word()?
+            s.expect(",")?
+            var v = s.word()?
+            s.expect(">")?
+            typ = "map<" + k + "," + v + ">"
+        }
+        var name = s.word()?
+        s.expect("=")?
+        var num = strconv.Atoi(s.word()?)?
+        if s.peek()? == "[" {
+            s.expect("[")?
+            skipBracket(s)?
+        }
+        s.expect(";")?
+        m.fields = append(m.fields, pField{name: name, typ: typ, num: num, repeated: repeated})
+    }
+}
+
+func parseEnum(s *scanner) pEnum! {
+    var e = pEnum{name: s.word()?}
+    s.expect("{")?
+    for {
+        var w = s.word()?
+        if w == "" {
+            return error("proto: enum " + e.name + " is not closed")
+        }
+        if w == "}" {
+            return e
+        }
+        if w == "option" || w == "reserved" {
+            skipStmt(s)?
+            continue
+        }
+        s.expect("=")?
+        var n = strconv.Atoi(s.word()?)?
+        if s.peek()? == "[" {
+            s.expect("[")?
+            skipBracket(s)?
+        }
+        s.expect(";")?
+        e.values = append(e.values, w)
+        e.nums = append(e.nums, n)
+    }
+}
+
+func parseService(s *scanner) pService! {
+    var sv = pService{name: s.word()?}
+    s.expect("{")?
+    for {
+        var w = s.word()?
+        if w == "" {
+            return error("proto: service " + sv.name + " is not closed")
+        }
+        if w == "}" {
+            return sv
+        }
+        if w == "option" {
+            skipStmt(s)?
+            continue
+        }
+        if w == "rpc" {
+            sv.rpcs = append(sv.rpcs, parseRpc(s)?)
+            continue
+        }
+        return error("proto: unexpected " + strconv.Quote(w) + " in service " + sv.name)
+    }
+}
+
+func parseRpc(s *scanner) pRpc! {
+    var r = pRpc{name: s.word()?}
+    s.expect("(")?
+    if s.peek()? == "stream" {
+        s.word()?
+        r.clientStream = true
+    }
+    r.input = s.word()?
+    s.expect(")")?
+    s.expect("returns")?
+    s.expect("(")?
+    if s.peek()? == "stream" {
+        s.word()?
+        r.serverStream = true
+    }
+    r.output = s.word()?
+    s.expect(")")?
+    if s.peek()? == "{" {
+        skipStmt(s)?
+    } else {
+        s.expect(";")?
+    }
+    return r
+}

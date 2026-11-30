@@ -1,0 +1,9 @@
+[package]
+name = "grpc-gen-check"
+version = "0.1.0"
+namespace = "gencheck"
+entry = "src/main.zl"
+
+[dependencies]
+grpc = { path = "../.." }
+protobuf = { git = "github.com/zell-lang/protobuf", version = "^1.1" }

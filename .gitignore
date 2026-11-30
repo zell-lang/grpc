@@ -8,3 +8,10 @@ interop/go/go-server
 interop/go/build.log
 interop/go/tidy.log
 interop/go/port.txt
+generator/grpc-gen*
+generator/build.log
+generator/zell.lock
+generator/.zell/
+generator/check/src/echo_gen.zl
+generator/check/check.log
+generator/check/.zell/

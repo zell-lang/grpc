@@ -1,0 +1,43 @@
+// grpc-gen <file.proto> <out.zl> [namespace] writes Zell source for the
+// messages, enums and services of a proto3 file.
+namespace grpcgen
+
+import io
+
+func main() {
+    var args = os.Args()
+    if len(args) < 3 {
+        io.Eprintln("usage: grpc-gen <file.proto> <out.zl> [namespace]")
+        return
+    }
+    var src = ""
+    try {
+        src = io.ReadFile(args[1])?
+    } catch err {
+        io.Eprintln("grpc-gen: " + err.Message())
+        return
+    }
+    var f = pFile{}
+    try {
+        f = parse(src)?
+    } catch err {
+        io.Eprintln("grpc-gen: " + err.Message())
+        return
+    }
+    var ns = ""
+    if len(args) > 3 {
+        ns = args[3]
+    }
+    var code = ""
+    try {
+        code = emit(f, ns, args[1])?
+    } catch err {
+        io.Eprintln("grpc-gen: " + err.Message())
+        return
+    }
+    try {
+        io.WriteFile(args[2], code)?
+    } catch err {
+        io.Eprintln("grpc-gen: " + err.Message())
+    }
+}

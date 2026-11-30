@@ -1,0 +1,8 @@
+[package]
+name = "grpc-gen"
+version = "1.0.0"
+namespace = "grpcgen"
+entry = "src/main.zl"
+
+license = "MIT"
+description = "Zell source from .proto files: messages, enums, service clients and registration"
