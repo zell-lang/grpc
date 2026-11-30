@@ -56,6 +56,22 @@ else
     echo "chat: unexpected $chat"
 fi
 
+listed=$(grpcurl -plaintext "127.0.0.1:$port" list 2>&1 || true)
+if echo "$listed" | grep -q 'test.Echo'; then
+    ok=$((ok + 1))
+    echo "list: $listed"
+else
+    echo "list unexpected: $listed"
+fi
+
+nopro=$(grpcurl -plaintext -d '{"text": "hi"}' "127.0.0.1:$port" test.Echo/Say 2>&1 || true)
+if echo "$nopro" | grep -q '"hi!"'; then
+    ok=$((ok + 1))
+    echo "reflected call: $nopro"
+else
+    echo "reflected call unexpected: $nopro"
+fi
+
 err=$(grpcurl -plaintext -import-path . -proto echo.proto -d '{"text": ""}' "127.0.0.1:$port" test.Echo/Say 2>&1 || true)
 if echo "$err" | grep -q 'NotFound'; then
     ok=$((ok + 1))
@@ -72,5 +88,5 @@ else
     echo "unimplemented: unexpected $unimpl"
 fi
 
-echo "interop: $ok/6"
-[ "$ok" -eq 6 ]
+echo "interop: $ok/8"
+[ "$ok" -eq 8 ]

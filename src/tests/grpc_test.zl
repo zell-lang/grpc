@@ -447,3 +447,47 @@ async func ExampleBidiClient() {
     // Output:
     // echo:a echo:b true
 }
+
+async func runReflect() void! {
+    var s = NewServer()
+    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true, StreamBodies: true}
+    srv.Listen()?
+    var serving = srv.Serve()
+    var c = NewClient(srv.URL())
+    var b = await c.OpenBidi<ReflectionRequest, ReflectionResponse>("grpc.reflection.v1alpha.ServerReflection", "ServerReflectionInfo", CallOptions{})?
+    // the services of the server, in registration order
+    await b.Send(ReflectionRequest{})?
+    var list = await b.Recv()?
+    var names = ""
+    for sv in list.ListResponse.Services {
+        names += sv.Name + " "
+    }
+    println(names)
+    // the file descriptor of one service
+    await b.Send(ReflectionRequest{FileContainingSymbol: "grpc.health.v1.Health"})?
+    var desc = await b.Recv()?
+    println(len(desc.FileResponse.Files))
+    var f = protobuf.Decode<fdProto>(desc.FileResponse.Files[0])?
+    println(
+        f.Name,
+        f.Package,
+        f.Services[0].Name,
+        f.Services[0].Methods[0].Name,
+        f.Services[0].Methods[0].InputType,
+    )
+    await b.CloseSend()
+    await srv.Shutdown()
+    await serving?
+}
+
+async func ExampleReflect() {
+    try {
+        await runReflect()?
+    } catch err {
+        println("unexpected:", err.Message())
+    }
+    // Output:
+    // grpc.health.v1.Health grpc.reflection.v1alpha.ServerReflection
+    // 1
+    // grpc.health.v1.proto grpc.health.v1 Health Check .grpc.health.v1.HealthCheckRequest
+}

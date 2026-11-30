@@ -269,6 +269,8 @@ struct Server {
     streams   map[string]func(*Call, []byte, *http.Response) Task<reply>
     streamIns map[string]func(*Call, *http.Request) Task<reply>
     bidis     map[string]func(*Call, *http.Request, *http.Response) Task<reply>
+    refl      map[string]fdProto
+    reflOrder []string
     health    bool
     gzip      bool
 
@@ -283,6 +285,7 @@ struct Server {
         this.handlers[service + "/" + method] = func(c *Call, body []byte) Task<reply> {
             return invoke<Q, R>(h, c, body)
         }
+        registerMethod<Q, R>(this, service, method, false, false)
         return this
     }
 
@@ -293,6 +296,7 @@ struct Server {
         this.streams[service + "/" + method] = func(c *Call, body []byte, res *http.Response) Task<reply> {
             return invokeStream<Q, R>(h, c, body, res)
         }
+        registerMethod<Q, R>(this, service, method, false, true)
         return this
     }
 
@@ -304,6 +308,7 @@ struct Server {
         this.streamIns[service + "/" + method] = func(c *Call, req *http.Request) Task<reply> {
             return invokeStreamIn<Q, R>(h, c, req)
         }
+        registerMethod<Q, R>(this, service, method, true, false)
         return this
     }
 
@@ -315,6 +320,7 @@ struct Server {
         this.bidis[service + "/" + method] = func(c *Call, req *http.Request, res *http.Response) Task<reply> {
             return invokeBidi<Q, R>(h, c, req, res)
         }
+        registerMethod<Q, R>(this, service, method, true, true)
         return this
     }
 
@@ -355,9 +361,17 @@ func NewServer() *Server {
         streams: map[string]func(*Call, []byte, *http.Response) Task<reply>{},
         streamIns: map[string]func(*Call, *http.Request) Task<reply>{},
         bidis: map[string]func(*Call, *http.Request, *http.Response) Task<reply>{},
+        refl: map[string]fdProto{},
+        reflOrder: [],
         health: true,
     }
     s.Handle<HealthCheckRequest, HealthCheckResponse>("grpc.health.v1.Health", "Check", healthCheck)
+    registerMethod<ReflectionRequest, ReflectionResponse>(s, "grpc.reflection.v1alpha.ServerReflection", "ServerReflectionInfo", true, true)
+    s.bidis["grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"] = func(c *Call, req *http.Request, res *http.Response) Task<reply> {
+        return invokeBidi<ReflectionRequest, ReflectionResponse>(func(cc *Call, rs *RecvStream<ReflectionRequest>, st *Stream<ReflectionResponse>) Task<void!> {
+            return reflectHandler(s, cc, rs, st)
+        }, c, req, res)
+    }
     return s
 }
 
@@ -542,6 +556,344 @@ async func healthCheck(c *Call, req HealthCheckRequest) HealthCheckResponse! {
         return statusErr(Code.NotFound, "unknown service " + req.Service)
     }
     return HealthCheckResponse{Status: st}
+}
+
+// ---- reflection (grpc.reflection.v1alpha) ----------------------------------
+//
+// The descriptors are built from the compile-time reflection of the
+// registered messages, so grpcurl and other clients discover the service
+// without a .proto file.
+
+struct ReflectionRequest {
+    @proto.Proto(1) Host                     string
+    @proto.Proto(3) FileByFilename           string
+    @proto.Proto(4) FileContainingSymbol     string
+    @proto.Proto(6) AllExtensionNumbersOfType string
+    @proto.Proto(7) ListServices             string
+}
+
+struct ServiceResponse {
+    @proto.Proto(1) Name string
+}
+
+struct ListServiceResponse {
+    @proto.Proto(1) Services []ServiceResponse
+}
+
+struct FileDescriptorResponse {
+    // one serialized FileDescriptorProto per file
+    @proto.Proto(1, type: "bytes") Files [][]byte
+}
+
+struct ErrorResponse {
+    @proto.Proto(1) ErrorCode    int32
+    @proto.Proto(2) ErrorMessage string
+}
+
+struct ReflectionResponse {
+    @proto.Proto(1) ValidHost       string
+    @proto.Proto(2) OriginalRequest ReflectionRequest
+    @proto.Proto(4) FileResponse    FileDescriptorResponse
+    @proto.Proto(6) ListResponse    ListServiceResponse
+    @proto.Proto(7) Error           ErrorResponse
+}
+
+// FileDescriptorProto (only the fields a descriptor needs).
+struct fdProto {
+    @proto.Proto(1)  Name     string
+    @proto.Proto(2)  Package  string
+    @proto.Proto(4)  Messages []dpProto
+    @proto.Proto(6)  Services []sdProto
+    @proto.Proto(12) Syntax   string
+}
+
+// DescriptorProto.
+struct dpProto {
+    @proto.Proto(1) Name   string
+    @proto.Proto(2) Fields []fdpProto
+}
+
+// FieldDescriptorProto: label 1 optional / 3 repeated; type numbers as in
+// the spec (1 double, 2 float, 3 int64, 5 int32, 6 fixed64, 7 fixed32,
+// 8 bool, 9 string, 11 message, 12 bytes, 13 uint32, 4 uint64, 14 enum,
+// 15 sfixed32, 16 sfixed64, 17 sint32, 18 sint64).
+struct fdpProto {
+    @proto.Proto(1)  Name     string
+    @proto.Proto(3)  Number   int32
+    @proto.Proto(4)  Label    int32
+    @proto.Proto(5)  Type     int32
+    @proto.Proto(6)  TypeName string
+    @proto.Proto(10) JsonName string
+}
+
+// ServiceDescriptorProto.
+struct sdProto {
+    @proto.Proto(1) Name    string
+    @proto.Proto(2) Methods []mdProto
+}
+
+// MethodDescriptorProto.
+struct mdProto {
+    @proto.Proto(1) Name            string
+    @proto.Proto(2) InputType       string
+    @proto.Proto(3) OutputType      string
+    @proto.Proto(5) ClientStreaming bool
+    @proto.Proto(6) ServerStreaming bool
+}
+
+// pkgOf and nameOf split "test.Echo" into the proto package and the name.
+func pkgOf(service string) string {
+    var dot = strings.LastIndex(service, ".")
+    if dot < 0 {
+        return ""
+    }
+    return service[..dot]
+}
+
+func nameOf(service string) string {
+    var dot = strings.LastIndex(service, ".")
+    if dot < 0 {
+        return service
+    }
+    return service[dot + 1..]
+}
+
+func qualify(pkg string, name string) string {
+    if pkg == "" {
+        return name
+    }
+    return pkg + "." + name
+}
+
+func fileName(pkg string) string {
+    if pkg == "" {
+        return "service.proto"
+    }
+    return pkg + ".proto"
+}
+
+// protoTypeOf maps a Zell kind to the FieldDescriptorProto type number.
+func protoTypeOf(k reflect.Kind) int32 {
+    switch k {
+        case reflect.Kind.Float:
+            return 1
+        case reflect.Kind.Float32:
+            return 2
+        case reflect.Kind.Int:
+            return 3
+        case reflect.Kind.Uint:
+            return 4
+        case reflect.Kind.Int8:
+            return 5
+        case reflect.Kind.Int16:
+            return 5
+        case reflect.Kind.Int32:
+            return 5
+        case reflect.Kind.Char:
+            return 5
+        case reflect.Kind.Bool:
+            return 8
+        case reflect.Kind.String:
+            return 9
+        case reflect.Kind.Struct:
+            return 11
+        case reflect.Kind.Enum:
+            return 14
+    }
+    return 9
+}
+
+// lowerFirst makes the JSON name of a field from its Zell name.
+func lowerFirst(s string) string {
+    if s == "" {
+        return s
+    }
+    var c = int(s[0])
+    if c >= 65 && c <= 90 {
+        return "abcdefghijklmnopqrstuvwxyz"[c - 65..c - 64] + s[1..]
+    }
+    return s
+}
+
+// describeField maps one tagged field.
+func describeField(name string, att *proto.Proto, t *reflect.TypeInfo, pkg string) fdpProto {
+    var out = fdpProto{Name: name, JsonName: lowerFirst(name), Number: int32(att.Number()), Label: 1}
+    var ty = t
+    if t.Kind == reflect.Kind.Slice && att.WireType() != "bytes" {
+        out.Label = 3
+        ty = t.Elem
+    }
+    switch att.WireType() {
+        case "bytes":
+            out.Type = 12
+            return out
+        case "sint32":
+            out.Type = 17
+            return out
+        case "sint64":
+            out.Type = 18
+            return out
+        case "fixed32":
+            out.Type = 7
+            return out
+        case "fixed64":
+            out.Type = 6
+            return out
+        case "sfixed32":
+            out.Type = 15
+            return out
+        case "sfixed64":
+            out.Type = 16
+            return out
+        case "float":
+            out.Type = 2
+            return out
+        case "double":
+            out.Type = 1
+            return out
+    }
+    out.Type = protoTypeOf(ty.Kind)
+    if out.Type == 11 {
+        out.TypeName = "." + qualify(pkg, ty.Name)
+    }
+    return out
+}
+
+// describeMessage builds the DescriptorProto of a tagged message.
+func describeMessage<M>(pkg string) dpProto {
+    var d = dpProto{Name: reflect.TypeOf<M>().Name}
+    for f in reflect.Fields<M>() {
+        var att = f.Attribute<proto.Proto>()
+        if att == nil {
+            continue
+        }
+        d.Fields = append(d.Fields, describeField(f.Name, att, f.Type, pkg))
+    }
+    return d
+}
+
+func typeName<M>(pkg string) string {
+    return "." + qualify(pkg, reflect.TypeOf<M>().Name)
+}
+
+// addMessage adds the descriptor of M to the file once.
+func addMessage<M>(f fdProto, pkg string) fdProto {
+    var name = reflect.TypeOf<M>().Name
+    for m in f.Messages {
+        if m.Name == name {
+            return f
+        }
+    }
+    f.Messages = append(f.Messages, describeMessage<M>(pkg))
+    return f
+}
+
+// registerMethod records one method in the file descriptor of the service.
+func registerMethod<Q, R>(s *Server, service string, method string, clientStreaming bool, serverStreaming bool) {
+    var pkg = pkgOf(service)
+    var f = s.refl[service]
+    if f.Name == "" {
+        f = fdProto{Name: fileName(pkg), Package: pkg, Syntax: "proto3"}
+        f.Services = append(f.Services, sdProto{Name: nameOf(service)})
+    }
+    f = addMessage<Q>(f, pkg)
+    f = addMessage<R>(f, pkg)
+    f.Services[0].Methods = append(f.Services[0].Methods, mdProto{
+        Name: method,
+        InputType: typeName<Q>(pkg),
+        OutputType: typeName<R>(pkg),
+        ClientStreaming: clientStreaming,
+        ServerStreaming: serverStreaming,
+    })
+    s.refl[service] = f
+    var seen = false
+    for sv in s.reflOrder {
+        if sv == service {
+            seen = true
+        }
+    }
+    if !seen {
+        s.reflOrder = append(s.reflOrder, service)
+    }
+}
+
+// lookupSymbol returns the serialized file of a service, a method under it
+// or one of its messages.
+func lookupSymbol(s *Server, sym string) []byte {
+    for service in s.reflOrder {
+        var f = s.refl[service]
+        if sym == service || strings.HasPrefix(sym, service + ".") {
+            return protobuf.Encode(f)
+        }
+        for m in f.Messages {
+            if sym == qualify(f.Package, m.Name) {
+                return protobuf.Encode(f)
+            }
+        }
+    }
+    return nil
+}
+
+// lookupFile returns the serialized file by its name ("test.proto").
+func lookupFile(s *Server, fname string) []byte {
+    var base = fname
+    var slash = strings.LastIndex(fname, "/")
+    if slash >= 0 {
+        base = fname[slash + 1..]
+    }
+    for service in s.reflOrder {
+        var f = s.refl[service]
+        if f.Name == base || f.Name == fname {
+            return protobuf.Encode(f)
+        }
+    }
+    return nil
+}
+
+// reflectHandler serves grpc.reflection.v1alpha: list the services, give
+// the file of a symbol or of a file name.
+async func reflectHandler(
+    s *Server,
+    c *Call,
+    rs *RecvStream<ReflectionRequest>,
+    st *Stream<ReflectionResponse>,
+) void! {
+    for {
+        var req ReflectionRequest
+        try {
+            req = await rs.Recv()?
+        } catch err {
+            if errors.Is(err, io.EOF) {
+                return
+            }
+            return err
+        }
+        var resp = ReflectionResponse{ValidHost: req.Host, OriginalRequest: req}
+        if req.FileContainingSymbol != "" {
+            var data = lookupSymbol(s, req.FileContainingSymbol)
+            if data == nil {
+                resp.Error = ErrorResponse{ErrorCode: 5, ErrorMessage: "symbol not found: " + req.FileContainingSymbol}
+            } else {
+                var files [][]byte = [data]
+                resp.FileResponse = FileDescriptorResponse{Files: files}
+            }
+        } else if req.FileByFilename != "" {
+            var data = lookupFile(s, req.FileByFilename)
+            if data == nil {
+                resp.Error = ErrorResponse{ErrorCode: 5, ErrorMessage: "file not found: " + req.FileByFilename}
+            } else {
+                var files [][]byte = [data]
+                resp.FileResponse = FileDescriptorResponse{Files: files}
+            }
+        } else {
+            var list = ListServiceResponse{}
+            for service in s.reflOrder {
+                list.Services = append(list.Services, ServiceResponse{Name: service})
+            }
+            resp.ListResponse = list
+        }
+        await st.Send(resp)?
+    }
 }
 
 // invoke decodes the request message, runs the handler and encodes the
