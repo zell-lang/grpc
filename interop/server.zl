@@ -67,7 +67,47 @@ async func Chat(c *grpc.Call, rs *grpc.RecvStream<EchoRequest>, st *grpc.Stream<
     }
 }
 
+// runClient is the Zell side of scripts/interop-go.sh: the four method
+// shapes against another gRPC implementation ("interop-server client URL").
+async func runClient(target string) void! {
+    var c = grpc.NewClient(target)
+    var say = await c.Call<EchoRequest, EchoReply>("test.Echo", "Say", EchoRequest{Text: "hi"}, grpc.CallOptions{})?
+    println("say:", say.Text, say.Count)
+
+    var st = await c.OpenStream<EchoRequest, EchoReply>("test.Echo", "Count", EchoRequest{Text: "abc"}, grpc.CallOptions{})?
+    var n = 0
+    for {
+        try {
+            var _ = await st.Recv()?
+        } catch err {
+            if errors.Is(err, io.EOF) {
+                break
+            }
+            return err
+        }
+        n += 1
+    }
+    println("count:", n)
+
+    var ss = c.OpenSend<EchoRequest, EchoReply>("test.Echo", "Sum", grpc.CallOptions{})
+    ss.Send(EchoRequest{Text: "ab"})
+    ss.Send(EchoRequest{Text: "cde"})
+    var sum = await ss.CloseAndRecv()?
+    println("sum:", sum.Text, sum.Count)
+
+    var b = await c.OpenBidi<EchoRequest, EchoReply>("test.Echo", "Chat", grpc.CallOptions{})?
+    await b.Send(EchoRequest{Text: "x"})?
+    var r1 = await b.Recv()?
+    await b.CloseSend()
+    println("chat:", r1.Text)
+}
+
 async func main() void! {
+    var args = os.Args()
+    if len(args) > 2 && args[1] == "client" {
+        await runClient(args[2])?
+        return
+    }
     var s = grpc.NewServer()
     s.Handle<EchoRequest, EchoReply>("test.Echo", "Say", Say)
     s.Stream<EchoRequest, EchoReply>("test.Echo", "Count", Count)

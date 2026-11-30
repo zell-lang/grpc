@@ -4,3 +4,7 @@ interop/interop-server*
 interop/build.log
 interop/port.txt
 interop/zell.lock
+interop/go/go-server
+interop/go/build.log
+interop/go/tidy.log
+interop/go/port.txt
