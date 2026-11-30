@@ -705,6 +705,13 @@ struct Client {
     func OpenSend<Q, R>(service string, method string, o CallOptions) *SendStream<Q, R> {
         return new SendStream<Q, R>{c: this, service: service, method: method, o: o}
     }
+
+    // OpenBidi starts the bidirectional method service/method: Send writes
+    // request messages, Recv reads the replies as they arrive, CloseSend
+    // half-closes the request.
+    func OpenBidi<Q, R>(service string, method string, o CallOptions) Task<*ClientBidi<Q, R>!> {
+        return openBidi<Q, R>(this, service, method, o)
+    }
 }
 
 // NewClient returns a client for target.
@@ -809,21 +816,18 @@ func buildRequest<Q>(c *Client, service string, method string, req Q, o CallOpti
 
 // ClientStream receives the replies of a server-streaming call.
 struct ClientStream<R> {
-    res    http.Response
-    reader *http.BodyReader
-    buf    []byte
-    done   bool
+    frames *frameStream
 
     // Recv returns the next message; io.EOF at the end of a stream that
     // ended with OK, a *StatusError otherwise.
     func Recv() Task<R!> {
-        return recvStream<R>(this)
+        return this.frames.Next<R>()
     }
 
     // Close stops reading (the stream is reset unless it already ended).
     func Close() {
-        if this.reader != nil {
-            this.reader.Close()
+        if this.frames.reader != nil {
+            this.frames.reader.Close()
         }
     }
 }
@@ -844,57 +848,148 @@ async func openStreamTask<Q, R>(c *Client, service string, method string, req Q,
         }
         return statusErr(Code.Unavailable, "HTTP " + strconv.Itoa(res.Status))
     }
-    return new ClientStream<R>{res: res, reader: res.Reader, buf: []}
+    return new ClientStream<R>{frames: new frameStream{res: res, reader: res.Reader}}
 }
 
-async func recvStream<R>(s *ClientStream<R>) R! {
-    if s.done {
+// frameStream reads the gRPC message frames of a streamed response: buf
+// keeps an incomplete frame, done marks the end; the status of the end
+// comes from the trailers of res. A pointer to it is passed around (the
+// fields stay addressable).
+struct frameStream {
+    reader *http.BodyReader
+    buf    []byte
+    done   bool
+    res    http.Response
+
+    // Next returns the next message; io.EOF after the last one, a
+    // *StatusError when the stream ended with one.
+    func Next<R>() Task<R!> {
+        return nextReply<R>(this)
+    }
+}
+
+async func nextReply<R>(f *frameStream) R! {
+    if f.done {
         return io.EOF
     }
     var eof = false
-    for len(s.buf) < 5 {
-        var piece = await s.reader.Read(65536)?
+    for len(f.buf) < 5 {
+        var piece = await f.reader.Read(65536)?
         if len(piece) == 0 {
             eof = true
             break
         }
-        s.buf = append(s.buf, piece...)
+        f.buf = append(f.buf, piece...)
     }
     if eof {
-        var end = try streamEnd<R>(s) catch err {
-            return err
+        f.done = true
+        if len(f.buf) != 0 {
+            return StatusError{Code: int(Code.Internal), Msg: "grpc: truncated message frame"}
         }
-        return end
+        var st = f.res.Trailer("Grpc-Status")
+        if st != "" && st != "0" {
+            var code = try strconv.Atoi(st) else int(Code.Unknown)
+            return StatusError{Code: code, Msg: decodeMessage(f.res.Trailer("Grpc-Message"))}
+        }
+        return io.EOF
     }
-    if s.buf[0] != 0 {
-        s.done = true
+    if f.buf[0] != 0 {
+        f.done = true
         return StatusError{Code: int(Code.Internal), Msg: "grpc: compressed messages are not supported"}
     }
-    var n = int(s.buf[1]) << 24 | int(s.buf[2]) << 16 | int(s.buf[3]) << 8 | int(s.buf[4])
-    for len(s.buf) < 5 + n {
-        var piece = await s.reader.Read(65536)?
+    var n = int(f.buf[1]) << 24 | int(f.buf[2]) << 16 | int(f.buf[3]) << 8 | int(f.buf[4])
+    for len(f.buf) < 5 + n {
+        var piece = await f.reader.Read(65536)?
         if len(piece) == 0 {
-            s.done = true
+            f.done = true
             return StatusError{Code: int(Code.Internal), Msg: "grpc: truncated message"}
         }
-        s.buf = append(s.buf, piece...)
+        f.buf = append(f.buf, piece...)
     }
-    var msg = s.buf[5..5 + n]
-    s.buf = s.buf[5 + n..]
+    var msg = f.buf[5..5 + n]
+    f.buf = f.buf[5 + n..]
     return protobuf.Decode<R>(msg)?
 }
 
-// streamEnd finishes a stream: the status from the trailers, io.EOF when it
-// ended with OK.
-func streamEnd<R>(s *ClientStream<R>) R! {
-    s.done = true
-    if len(s.buf) != 0 {
-        return StatusError{Code: int(Code.Internal), Msg: "grpc: truncated message frame"}
+// A channel-backed request body: Send delivers one chunk, the empty chunk
+// ends the request (END_STREAM).
+struct callPipe {
+    ch task.Channel<[]byte>
+
+    func Read(n int) Task<[]byte!> {
+        return pipeRead(this)
     }
-    var st = s.res.Trailer("Grpc-Status")
-    if st != "" && st != "0" {
-        var code = try strconv.Atoi(st) else int(Code.Unknown)
-        return StatusError{Code: code, Msg: decodeMessage(s.res.Trailer("Grpc-Message"))}
+}
+
+async func pipeRead(p *callPipe) []byte! {
+    try {
+        return await p.ch.Recv()?
+    } catch err {
+        return []
     }
-    return io.EOF
+}
+
+// ClientBidi is an open bidirectional call: Send writes request messages,
+// Recv reads the replies as they arrive, CloseSend half-closes the request.
+struct ClientBidi<Q, R> {
+    frames *frameStream
+    out    *callPipe
+    closed bool
+
+    // Send writes one request message.
+    func Send(q Q) Task<void!> {
+        return bidiSend(this, q)
+    }
+
+    // CloseSend half-closes the request stream.
+    func CloseSend() Task<void> {
+        return bidiClose(this)
+    }
+
+    // Recv reads the next reply; io.EOF at the end, *StatusError otherwise.
+    func Recv() Task<R!> {
+        return this.frames.Next<R>()
+    }
+}
+
+async func bidiSend<Q, R>(b *ClientBidi<Q, R>, q Q) void! {
+    if b.closed {
+        return error("grpc: the send side is closed")
+    }
+    var frame = frameMessage(protobuf.Encode(q))
+    await b.out.ch.Send(frame)
+    return
+}
+
+async func bidiClose<Q, R>(b *ClientBidi<Q, R>) {
+    if b.closed {
+        return
+    }
+    b.closed = true
+    var end []byte = []
+    await b.out.ch.Send(end)
+}
+
+async func openBidi<Q, R>(c *Client, service string, method string, o CallOptions) *ClientBidi<Q, R>! {
+    var pipe = new callPipe{ch: task.Channel<[]byte>(8)}
+    var cr = http.NewRequest("POST", c.target + "/" + service + "/" + method)
+    cr.Header("Content-Type", "application/grpc")
+    cr.Header("TE", "trailers")
+    cr.Header("Grpc-Accept-Encoding", "identity")
+    if o.TimeoutMS > 0 {
+        cr.Header("Grpc-Timeout", strconv.Itoa(o.TimeoutMS) + "m")
+    }
+    for k, v in o.Metadata {
+        cr.Header(k, v)
+    }
+    cr.BodyStream(pipe)
+    cr.ReturnEarly()
+    var res = await c.inner.Stream(cr)?
+    if res.Status != 0 && res.Status != 200 {
+        if res.Reader != nil {
+            res.Reader.Close()
+        }
+        return statusErr(Code.Unavailable, "HTTP " + strconv.Itoa(res.Status))
+    }
+    return new ClientBidi<Q, R>{frames: new frameStream{res: res, reader: res.Reader}, out: pipe}
 }

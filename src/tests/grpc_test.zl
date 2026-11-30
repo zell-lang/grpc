@@ -369,3 +369,37 @@ async func ExampleBidi() {
     // 200 0
     // 2 echo:a echo:bb
 }
+
+async func runBidiClient() void! {
+    var s = NewServer()
+    s.Bidi<EchoRequest, EchoReply>("test.Echo", "Chat", chatHandler)
+    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true, StreamBodies: true}
+    srv.Listen()?
+    var serving = srv.Serve()
+    var c = NewClient(srv.URL())
+    var b = await c.OpenBidi<EchoRequest, EchoReply>("test.Echo", "Chat", CallOptions{})?
+    await b.Send(EchoRequest{Text: "a"})?
+    var r1 = await b.Recv()?
+    await b.Send(EchoRequest{Text: "b"})?
+    var r2 = await b.Recv()?
+    await b.CloseSend()
+    var eof = false
+    try {
+        var _ = await b.Recv()?
+    } catch err {
+        eof = errors.Is(err, io.EOF)
+    }
+    println(r1.Text, r2.Text, eof)
+    await srv.Shutdown()
+    await serving?
+}
+
+async func ExampleBidiClient() {
+    try {
+        await runBidiClient()?
+    } catch err {
+        println("unexpected:", err.Message())
+    }
+    // Output:
+    // echo:a echo:b true
+}
