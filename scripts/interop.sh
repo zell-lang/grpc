@@ -1,0 +1,50 @@
+#!/bin/sh
+# Interop with grpcurl: the Zell server of interop/server.zl is called by
+# gRPC's reference command-line client with the .proto of the service.
+# Needs grpcurl and a zell (ZELL=..., ZELL_TARGETS=... for a runtime).
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+ZELL=${ZELL:-zell}
+
+cd "$here/interop"
+rm -f interop-server port.txt
+"$ZELL" build -o interop-server > build.log 2>&1 || { cat build.log; exit 1; }
+
+./interop-server 2> port.txt &
+pid=$!
+trap 'kill $pid 2>/dev/null || true' EXIT
+
+for _ in $(seq 1 300); do
+    grep -q '^port' port.txt 2>/dev/null && break
+    sleep 0.05
+done
+port=$(awk '/^port/{print $2}' port.txt)
+[ -n "$port" ] || { echo "the server did not start"; cat port.txt; exit 1; }
+
+ok=0
+out=$(grpcurl -plaintext -import-path . -proto echo.proto -d '{"text": "hi"}' "127.0.0.1:$port" test.Echo/Say)
+if echo "$out" | grep -q '"hi!"' && echo "$out" | grep -q '"count": 2'; then
+    ok=$((ok + 1))
+    echo "Say: $out"
+else
+    echo "Say: unexpected $out"
+fi
+
+err=$(grpcurl -plaintext -import-path . -proto echo.proto -d '{"text": ""}' "127.0.0.1:$port" test.Echo/Say 2>&1 || true)
+if echo "$err" | grep -q 'NotFound'; then
+    ok=$((ok + 1))
+    echo "not found: $(echo "$err" | tr '\n' ' ' | head -c 120)"
+else
+    echo "status: unexpected $err"
+fi
+
+unimpl=$(grpcurl -plaintext -import-path . -proto echo.proto -d '{"text": "x"}' "127.0.0.1:$port" test.Echo/Missing 2>&1 || true)
+if echo "$unimpl" | grep -q 'Unimplemented'; then
+    ok=$((ok + 1))
+    echo "unimplemented: $(echo "$unimpl" | tr '\n' ' ' | head -c 120)"
+else
+    echo "unimplemented: unexpected $unimpl"
+fi
+
+echo "interop: $ok/3"
+[ "$ok" -eq 3 ]

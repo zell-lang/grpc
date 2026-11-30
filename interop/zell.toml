@@ -1,0 +1,9 @@
+[package]
+name = "grpc-interop"
+version = "0.1.0"
+namespace = "grpcinterop"
+entry = "server.zl"
+
+[dependencies]
+grpc = { path = ".." }
+protobuf = { git = "github.com/zell-lang/protobuf", version = "^1.0" }

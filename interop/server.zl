@@ -1,0 +1,34 @@
+// The interop server of scripts/interop.sh: test.Echo on h2c, printing its
+// port on stderr.
+namespace grpcinterop
+
+import io
+import net
+import grpc
+import protobuf
+
+struct EchoRequest {
+    @protobuf.Proto(1) Text string
+}
+
+struct EchoReply {
+    @protobuf.Proto(1) Text  string
+    @protobuf.Proto(2) Count int32
+}
+
+async func Say(c *grpc.Call, req EchoRequest) EchoReply! {
+    if req.Text == "" {
+        return grpc.NotFound("an empty echo")
+    }
+    return EchoReply{Text: req.Text + "!", Count: int32(len(req.Text))}
+}
+
+async func main() void! {
+    var s = grpc.NewServer()
+    s.Handle<EchoRequest, EchoReply>("test.Echo", "Say", Say)
+    var srv = http.Server{Addr: "127.0.0.1:0", Handler: s, H2C: true}
+    srv.Listen()?
+    var serving = srv.Serve()
+    io.Eprintln(fmt.Format("port {0}", srv.Port()))
+    await serving?
+}

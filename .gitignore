@@ -1,0 +1,6 @@
+.zell/
+target/
+interop/interop-server*
+interop/build.log
+interop/port.txt
+interop/zell.lock

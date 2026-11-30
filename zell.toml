@@ -1,0 +1,10 @@
+[package]
+name = "grpc"
+version = "1.0.0"
+namespace = "grpc"
+
+license = "MIT"
+description = "gRPC for Zell: unary calls over HTTP/2 with protobuf messages, statuses, deadlines and the health service"
+
+[dependencies]
+protobuf = { git = "github.com/zell-lang/protobuf", version = "^1.0" }

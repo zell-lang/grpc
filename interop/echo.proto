@@ -1,0 +1,20 @@
+// The messages of interop/server.zl, as a .proto a gRPC peer understands.
+syntax = "proto3";
+
+package test;
+
+message EchoRequest {
+    string text = 1;
+}
+
+message EchoReply {
+    string text = 1;
+    int32 count = 2;
+}
+
+service Echo {
+    rpc Say(EchoRequest) returns (EchoReply);
+    // Declared here, not registered on the server: grpcurl sends the call
+    // and expects UNIMPLEMENTED.
+    rpc Missing(EchoRequest) returns (EchoReply);
+}

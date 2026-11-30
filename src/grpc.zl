@@ -1,0 +1,455 @@
+// grpc: unary gRPC over HTTP/2 for Zell.
+//
+// The wire pieces come from the stdlib: HTTP/2 (h2c and TLS), response
+// trailers (grpc-status/grpc-message) and request deadlines (Grpc-Timeout).
+// Messages are protobuf structs of github.com/zell-lang/protobuf.
+//
+//	var s = grpc.NewServer()
+//	grpc.Handle<EchoRequest, EchoReply>(s, "test.Echo", "Say", say)
+//	var srv = http.Server{Addr: ":8080", Handler: s, H2C: true}
+//
+//	var c = grpc.Dial("http://127.0.0.1:8080")
+//	var reply = await grpc.Call<EchoRequest, EchoReply>(c, "test.Echo", "Say", req, grpc.CallOptions{TimeoutMS: 1000})?
+//
+// A handler answers with the reply type or with a *StatusError (NotFound,
+// InvalidArgument, ...); anything else is UNKNOWN. grpc.health.v1 is
+// registered on every server.
+namespace grpc
+
+import net
+import protobuf as proto
+
+// ---- statuses ------------------------------------------------------------------
+
+// The canonical gRPC status codes.
+enum Code {
+    Ok                 // 0
+    Cancelled          // 1
+    Unknown            // 2
+    InvalidArgument    // 3
+    DeadlineExceeded   // 4
+    NotFound           // 5
+    AlreadyExists      // 6
+    PermissionDenied   // 7
+    ResourceExhausted  // 8
+    FailedPrecondition // 9
+    Aborted            // 10
+    OutOfRange         // 11
+    Unimplemented      // 12
+    Internal           // 13
+    Unavailable        // 14
+    DataLoss           // 15
+    Unauthenticated    // 16
+}
+
+func codeName(c int) string {
+    switch c {
+        case 0: return "OK"
+        case 1: return "CANCELLED"
+        case 2: return "UNKNOWN"
+        case 3: return "INVALID_ARGUMENT"
+        case 4: return "DEADLINE_EXCEEDED"
+        case 5: return "NOT_FOUND"
+        case 6: return "ALREADY_EXISTS"
+        case 7: return "PERMISSION_DENIED"
+        case 8: return "RESOURCE_EXHAUSTED"
+        case 9: return "FAILED_PRECONDITION"
+        case 10: return "ABORTED"
+        case 11: return "OUT_OF_RANGE"
+        case 12: return "UNIMPLEMENTED"
+        case 13: return "INTERNAL"
+        case 14: return "UNAVAILABLE"
+        case 15: return "DATA_LOSS"
+        case 16: return "UNAUTHENTICATED"
+    }
+    return "code " + strconv.Itoa(c)
+}
+
+// StatusError is a gRPC status travelling as an error: handlers return it,
+// clients receive it (errors.As into *StatusError reads Code).
+struct StatusError {
+    Code int
+    Msg  string
+
+    func Message() string {
+        return "grpc: " + codeName(this.Code) + ": " + this.Msg
+    }
+}
+
+func statusErr(code Code, msg string) error {
+    return StatusError{Code: int(code), Msg: msg}
+}
+
+// NotFound, InvalidArgument, ... build the common statuses as errors.
+func NotFound(msg string) error {
+    return statusErr(Code.NotFound, msg)
+}
+
+func InvalidArgument(msg string) error {
+    return statusErr(Code.InvalidArgument, msg)
+}
+
+func PermissionDenied(msg string) error {
+    return statusErr(Code.PermissionDenied, msg)
+}
+
+func AlreadyExists(msg string) error {
+    return statusErr(Code.AlreadyExists, msg)
+}
+
+func FailedPrecondition(msg string) error {
+    return statusErr(Code.FailedPrecondition, msg)
+}
+
+func Unimplemented(msg string) error {
+    return statusErr(Code.Unimplemented, msg)
+}
+
+func Unauthenticated(msg string) error {
+    return statusErr(Code.Unauthenticated, msg)
+}
+
+func Internal(msg string) error {
+    return statusErr(Code.Internal, msg)
+}
+
+func Unavailable(msg string) error {
+    return statusErr(Code.Unavailable, msg)
+}
+
+// CodeOf returns the status of err (UNKNOWN for other errors).
+func CodeOf(err error) int {
+    if err == nil {
+        return int(Code.Ok)
+    }
+    var se StatusError
+    if errors.As(err, &se) {
+        return se.Code
+    }
+    if errors.Is(err, task.ErrCancelled) {
+        return int(Code.Cancelled)
+    }
+    return int(Code.Unknown)
+}
+
+// ---- grpc-message percent-encoding ----------------------------------------------
+
+// Percent-encodes everything outside printable ASCII (and '%'), as the spec
+// asks for grpc-message.
+func encodeMessage(s string) string {
+    var b = strings.Builder{}
+    for i in 0..len(s) {
+        var c = s[i]
+        if c > 32 && c < 127 && c != 37 {
+            b.Write(s[i..i + 1])
+            continue
+        }
+        b.Write("%" + hexPair(c))
+    }
+    return b.String()
+}
+
+func hexPair(c byte) string {
+    return digits(int(c >> 4)) + digits(int(c & 15))
+}
+
+func digits(n int) string {
+    if n < 10 {
+        return strconv.Itoa(n)
+    }
+    return "ABCDEF"[n - 10..n - 9]
+}
+
+func decodeMessage(s string) string {
+    var out []byte = []
+    var i = 0
+    for i < len(s) {
+        if s[i] == 37 && i + 2 < len(s) {
+            var hi = hexVal(s[i + 1])
+            var lo = hexVal(s[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out = append(out, byte(hi * 16 + lo))
+                i += 3
+                continue
+            }
+        }
+        out = append(out, s[i])
+        i += 1
+    }
+    return strings.FromBytes(out)
+}
+
+func hexVal(c byte) int {
+    if c >= 48 && c <= 57 {
+        return int(c - 48)
+    }
+    if c >= 65 && c <= 70 {
+        return int(c - 55)
+    }
+    if c >= 97 && c <= 102 {
+        return int(c - 87)
+    }
+    return -1
+}
+
+// ---- message frames ----------------------------------------------------------------
+
+// frameMessage is the gRPC length-prefixed message: flag 0 (not
+// compressed), the length as big-endian uint32, then the protobuf bytes.
+func frameMessage(payload []byte) []byte {
+    var n = len(payload)
+    var out []byte = [
+        0,
+        byte(n >> 24),
+        byte(n >> 16),
+        byte(n >> 8),
+        byte(n),
+    ]
+    return append(out, payload...)
+}
+
+// unframeMessage reads the first message of a body; ok is false when the
+// body holds no complete frame.
+func unframeMessage(body []byte) ([]byte, bool)! {
+    if len(body) == 0 {
+        return [], false
+    }
+    if len(body) < 5 {
+        return error("grpc: truncated message frame")
+    }
+    if body[0] != 0 {
+        return error("grpc: compressed messages are not supported")
+    }
+    var n = int(body[1]) << 24 | int(body[2]) << 16 | int(body[3]) << 8 | int(body[4])
+    if 5 + n > len(body) {
+        return error("grpc: truncated message")
+    }
+    return body[5..5 + n], true
+}
+
+// ---- server ---------------------------------------------------------------------
+
+// Call is one incoming call: its path and metadata.
+struct Call {
+    Path     string
+    Metadata map[string]string
+}
+
+// A unary handler: the reply, or a status error (NotFound, ...).
+// The signature must be func(*Call, Q) Task<R!>.
+
+// Server is a net.http handler serving registered unary methods.
+struct Server {
+    handlers map[string]func(*Call, []byte) Task<reply>
+    health   bool
+
+    // Serve handles one gRPC call (net.http.Handler).
+    func Serve(req *http.Request, res *http.Response) Task<void!> {
+        return serveCall(this, req, res)
+    }
+
+    // Handle registers the unary method (the handler is usually a plain
+    // func typed by the messages).
+    func Handle<Q, R>(service string, method string, h func(*Call, Q) Task<R!>) *Server {
+        this.handlers[service + "/" + method] = func(c *Call, body []byte) Task<reply> {
+            return invoke<Q, R>(h, c, body)
+        }
+        return this
+    }
+
+    // SetHealth marks the service as serving in grpc.health.v1 (Check and
+    // the default overall status). Returning from NOT_SERVING to SERVING
+    // again is up to the application.
+    func SetHealth(service string, serving bool) {
+        task.rtLock(&healthGuard)
+        if serving {
+            healthStatus[service] = 1
+        } else {
+            healthStatus[service] = 2
+        }
+        task.rtUnlock(&healthGuard)
+    }
+}
+
+// The reply of a handler after dispatch: the encoded body or a status.
+struct reply {
+    Body []byte
+    Code int
+    Msg  string
+}
+
+// NewServer returns a server with the health service registered.
+func NewServer() *Server {
+    var s = new Server{handlers: map[string]func(*Call, []byte) Task<reply>{}, health: true}
+    s.Handle<HealthCheckRequest, HealthCheckResponse>("grpc.health.v1.Health", "Check", healthCheck)
+    return s
+}
+
+// The health service (grpc.health.v1). Status is the enum as an integer:
+// 1 SERVING, 2 NOT_SERVING, 3 SERVICE_UNKNOWN (0 is UNKNOWN).
+struct HealthCheckRequest {
+    @proto.Proto(1) Service string
+}
+
+struct HealthCheckResponse {
+    @proto.Proto(1) Status int32
+}
+
+var healthStatus = map[string]int32{"": 1}
+
+var healthGuard = 0
+
+async func healthCheck(c *Call, req HealthCheckRequest) HealthCheckResponse! {
+    task.rtLock(&healthGuard)
+    var st = healthStatus[req.Service]
+    task.rtUnlock(&healthGuard)
+    if st == 0 {
+        return statusErr(Code.NotFound, "unknown service " + req.Service)
+    }
+    return HealthCheckResponse{Status: st}
+}
+
+// invoke decodes the request message, runs the handler and encodes the
+// reply; errors become statuses.
+async func invoke<Q, R>(h func(*Call, Q) Task<R!>, c *Call, body []byte) reply {
+    var out = reply{}
+    var req Q
+    try {
+        req = (protobuf.Decode<Q>(body)?)
+    } catch err {
+        out.Code = int(Code.Internal)
+        out.Msg = "cannot decode the request: " + err.Message()
+        return out
+    }
+    try {
+        var v = await h(c, req)?
+        out.Body = protobuf.Encode(v)
+    } catch err {
+        var se StatusError
+        if errors.As(err, &se) {
+            out.Code = se.Code
+            out.Msg = se.Msg
+        } else {
+            out.Code = CodeOf(err)
+            out.Msg = err.Message()
+        }
+    }
+    return out
+}
+
+async func serveCall(s *Server, req *http.Request, res *http.Response) void! {
+    var ct = req.Header("Content-Type")
+    if !strings.HasPrefix(ct, "application/grpc") {
+        res.Text(415, "grpc: the request is not application/grpc\n")
+        return
+    }
+    var path = strings.TrimPrefix(req.Path, "/")
+    res.SetHeader("Content-Type", "application/grpc")
+    var fn = s.handlers[path]
+    if req.Method != "POST" {
+        writeStatus(res, int(Code.Unimplemented), "grpc: " + req.Method + " is not supported")
+        return
+    }
+    if fn == nil {
+        writeStatus(res, int(Code.Unimplemented), "grpc: unknown method " + path)
+        return
+    }
+    var c = new Call{Path: path, Metadata: req.Headers}
+    var body []byte = []
+    var hasOne = false
+    try {
+        var (payload, ok) = unframeMessage(strings.Bytes(req.Body))?
+        body = payload
+        hasOne = ok
+    } catch err {
+        writeStatus(res, int(Code.Internal), err.Message())
+        return
+    }
+    if !hasOne {
+        writeStatus(res, int(Code.Internal), "grpc: the request has no message")
+        return
+    }
+    var out = await fn(c, body)
+    if out.Code != int(Code.Ok) {
+        writeStatus(res, out.Code, out.Msg)
+        return
+    }
+    res.Body = strings.FromBytes(frameMessage(out.Body))
+    res.SetTrailer("Grpc-Status", "0")
+}
+
+// writeStatus answers a call with no message body, only the status.
+func writeStatus(res *http.Response, code int, msg string) {
+    res.Status = 200
+    res.SetTrailer("Grpc-Status", strconv.Itoa(code))
+    if msg != "" {
+        res.SetTrailer("Grpc-Message", encodeMessage(msg))
+    }
+}
+
+// ---- client ---------------------------------------------------------------------
+
+// CallOptions of one call: a deadline in milliseconds and extra metadata
+// headers.
+struct CallOptions {
+    TimeoutMS int
+    Metadata  map[string]string
+}
+
+// Client talks to a server over one target ("http://host:port" for h2c,
+// "https://host:port" for TLS).
+struct Client {
+    target    string
+    transport http.Transport
+    inner     http.Client
+
+    // Call invokes the unary method service/method and decodes the reply.
+    func Call<Q, R>(service string, method string, req Q, o CallOptions) Task<R!> {
+        return call<Q, R>(this, service, method, req, o)
+    }
+}
+
+// NewClient returns a client for target.
+func NewClient(target string) *Client {
+    var t = new http.Transport{}
+    if strings.HasPrefix(target, "http://") {
+        t.H2C = true
+    }
+    return new Client{target: strings.TrimSuffix(target, "/"), transport: *t, inner: http.Client{Transport: t, Timeout: 30000}}
+}
+
+async func call<Q, R>(c *Client, service string, method string, req Q, o CallOptions) R! {
+    var cr = http.NewRequest("POST", c.target + "/" + service + "/" + method)
+    cr.Header("Content-Type", "application/grpc")
+    cr.Header("TE", "trailers")
+    cr.Header("Grpc-Accept-Encoding", "identity")
+    if o.TimeoutMS > 0 {
+        cr.Header("Grpc-Timeout", strconv.Itoa(o.TimeoutMS) + "m")
+    }
+    for k, v in o.Metadata {
+        cr.Header(k, v)
+    }
+    var payload = protobuf.Encode(req)
+    cr.Body(strings.FromBytes(frameMessage(payload)))
+    var res = await c.inner.Send(cr)?
+    if res.Status != 200 {
+        if res.Status == 504 {
+            return statusErr(Code.DeadlineExceeded, "the server answered 504")
+        }
+        return statusErr(Code.Unavailable, "HTTP " + strconv.Itoa(res.Status))
+    }
+    var st = res.Trailer("Grpc-Status")
+    if st != "" && st != "0" {
+        var code = try strconv.Atoi(st) else int(Code.Unknown)
+        return StatusError{Code: code, Msg: decodeMessage(res.Trailer("Grpc-Message"))}
+    }
+    var body = strings.Bytes(res.Body)
+    var one = try unframeMessage(body) catch err {
+        return StatusError{Code: int(Code.Internal), Msg: err.Message()}
+    }
+    var (msg, ok) = one
+    if !ok {
+        return StatusError{Code: int(Code.Internal), Msg: "the response has no message"}
+    }
+    return protobuf.Decode<R>(msg)?
+}
